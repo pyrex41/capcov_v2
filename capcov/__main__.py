@@ -173,7 +173,11 @@ def run_locked(args):
             key, identity, binding, artifact_sha256=evidence.digest(har) if har is not None else None,
             facts=facts, closed=closed, unresolved=blind,
         )
-        write(destination, envelope)
+        if destination.exists():
+            if destination.read_bytes() != evidence.canonical(envelope) + b"\n":
+                raise ValueError("evidence already published with different bytes, use a new run directory")
+        else:
+            write(destination, envelope)
         return envelope, 0
 
     admitted = []

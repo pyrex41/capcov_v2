@@ -93,6 +93,37 @@ reason = "Known missing archive scenario"
         self.prepare()
         self.assertEqual(self.cli("gate")["verdict"], "pass")
 
+    def test_obsolete_exemption_alone_fails_gate(self):
+        self.config.write_text(self.config.read_text() + '''
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Known missing archive scenario"
+''')
+        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
+                          self.request("POST", "/notes/12/archive")])
+        self.prepare()
+        result = self.cli("gate", status=1)
+        self.assertTrue(all(finding["cell"] == "both" for finding in result["findings"]))
+        self.assertEqual(len(result["obsolete_exemptions"]), 1)
+        self.assertFalse(result["unresolved"])
+
+    def test_capture_evidence_is_immutable_and_excludes_har_credentials(self):
+        entry = self.request("GET", "/notes?token=example-private-token")
+        entry["request"]["headers"] = [{"name": "Authorization", "value": "Bearer example-secret"}]
+        fresh_har = self.example / "fresh.har"
+        fresh_har.write_bytes(evidence.canonical({"log": {"entries": [entry]}}))
+        self.cli("discover")
+        script = "import os, shutil, sys; shutil.copyfile(sys.argv[1], os.environ['CAPCOV_HAR'])"
+        self.cli("observe", "--capture", sys.executable, "-c", script, fresh_har)
+        observed = self.work / "observe.json"
+        before = observed.read_bytes()
+        self.assertNotIn(b"example-private-token", before)
+        self.assertNotIn(b"example-secret", before)
+        error = self.cli("observe", "--har", self.har, status=2)
+        self.assertIn("already published with different bytes", error["operational_failure"])
+        self.assertEqual(observed.read_bytes(), before)
+
     def test_no_runtime_witness(self):
         self.config.write_text(self.config.read_text().replace("complete = true", "complete = false"))
         self.prepare()
