@@ -12,7 +12,7 @@ import sys
 import tempfile
 import tomllib
 
-from . import evidence, plugin, producers
+from . import evidence, outcomes, plugin, producers, replay, scip
 from .http import origin, surface
 from .worker import Worker, WorkerFailure
 
@@ -56,14 +56,25 @@ def local_key(path, create):
 def project(path):
     config_bytes = path.read_bytes()
     config = tomllib.loads(config_bytes.decode("utf-8"))
-    adapter, = config["adapters"]
-    if adapter["name"] != "treesitter-routes" or adapter["language"] != "go":
-        raise ValueError("the built-in discovery adapter expects Go Tree-sitter routes")
+    adapters = config["adapters"]
+    if "scip" in config and "static" in config.get("plugins", {}):
+        raise ValueError("SCIP resolution requires built-in static discovery")
+    if not adapters or any(adapter["name"] != "treesitter-routes" for adapter in adapters):
+        raise ValueError("configure at least one treesitter-routes adapter")
+    for adapter in adapters:
+        if adapter["language"] != "go" or "candidate_query" in adapter:
+            suffixes = adapter.get("suffixes")
+            if not isinstance(suffixes, list) or not suffixes or any(
+                not isinstance(suffix, str) or not suffix.startswith(".") for suffix in suffixes
+            ):
+                raise ValueError("a discovery profile requires nonempty source suffixes")
+            if not adapter.get("candidate_query"):
+                raise ValueError("a discovery profile requires a candidate query")
     root = path.parent / config["capcov"]["source"]
-    patterns = sorted(set(adapter["globs"]))
+    patterns = sorted({pattern for adapter in adapters for pattern in adapter["globs"]})
     source_id, files = evidence.snapshot(root, patterns)
     expected_origin = origin(config["observe"]["origin"])
-    return config, evidence.digest(config_bytes), adapter, root, patterns, source_id, files, expected_origin
+    return config, evidence.digest(config_bytes), adapters, root, patterns, source_id, files, expected_origin
 
 
 def capture(args, config, source_id):
@@ -110,7 +121,7 @@ def run(args):
 
 
 def run_locked(args):
-    config, policy, adapter, root, patterns, source_id, files, expected_origin = project(args.config)
+    config, policy, adapters, root, patterns, source_id, files, expected_origin = project(args.config)
     work = args.work
     ticket_path = work / "run.json"
 
@@ -122,7 +133,11 @@ def run_locked(args):
     specs = config.get("plugins", {})
     if set(specs) - {"static", "observe"}:
         raise ValueError("unsupported plugin role")
-    issuers = {"static": producers.STATIC, "observe": producers.OBSERVE}
+    profiled = len(adapters) != 1 or "candidate_query" in adapters[0]
+    issuers = {
+        "static": producers.PROFILE_STATIC if profiled else producers.STATIC,
+        "observe": producers.OBSERVE,
+    }
     for role, spec in specs.items():
         issuers[role] = plugin.identity(role, spec)
     key = local_key(work / "key", args.command == "discover")
@@ -139,7 +154,8 @@ def run_locked(args):
         raise ValueError("run authentication failed")
     if binding["source_sha256"] != source_id or binding["policy_sha256"] != policy:
         raise ValueError("source snapshot or policy mismatch, use a new run directory")
-    static_scope = [source_id]
+    static_scope = [source_id, policy] if profiled else [source_id]
+    static_predicate = "route-profile-inventory/v1" if profiled else "go-query-inventory/v1"
     runtime_scope = [binding["run_id"], *expected_origin]
     if args.command in {"discover", "observe"}:
         role = "static" if args.command == "discover" else "observe"
@@ -148,7 +164,7 @@ def run_locked(args):
         if role == "observe" and args.capture and destination.exists():
             raise ValueError("runtime evidence already published, use a new run directory")
         if role == "static":
-            relation, scope, witness = "static_surface", static_scope, "go-query-inventory/v1"
+            relation, scope, witness = "static_surface", static_scope, static_predicate
             complete, har = True, None
         else:
             relation, scope, witness = "runtime_surface", runtime_scope, "har-capture-inventory/v1"
@@ -159,7 +175,7 @@ def run_locked(args):
                                   identity, binding, scope, files, har)
             facts, closed, blind = body["facts"], body["closed"], body["unresolved"]
         else:
-            rows, blind = (producers.discover(files, adapter) if role == "static"
+            rows, blind = (producers.discover(files, adapters) if role == "static"
                            else producers.observe(har, expected_origin))
             facts = [{"rel": relation, "args": row} for row in rows]
             closed = [{"rel": relation, "scope_args": scope, "predicate": witness}] if complete and not blind else []
@@ -180,11 +196,64 @@ def run_locked(args):
             write(destination, envelope)
         return envelope, 0
 
+    outcome_spec = config.get("outcomes")
+    if outcome_spec is not None:
+        required = outcome_spec["required"]
+        if not isinstance(required, dict) or not required or any(
+            not name or not isinstance(cases, list) or not cases
+            or any(not isinstance(case, str) or not case for case in cases)
+            for name, cases in required.items()
+        ):
+            raise ValueError("outcomes.required must map outcome names to nonempty test lists")
+    checks = {}
+    if outcome_spec is not None:
+        checks["outcomes"] = (
+            outcomes.judge, outcome_spec,
+            lambda: outcomes.collect(outcome_spec, args.config.resolve().parent),
+        )
+    if "replay" in config:
+        replay_cases = replay.cases(config["replay"])
+        checks["replay"] = (
+            replay.judge, replay_cases, lambda: replay.collect(replay_cases, expected_origin),
+        )
+    if args.command in {"outcomes", "replay"}:
+        name = args.command
+        if name not in checks:
+            raise ValueError(f"configure {name} before collecting evidence")
+        judge, spec, collect = checks[name]
+        destination = work / f"{name}.json"
+        if destination.exists():
+            raise ValueError(f"{name} evidence already published, use a new run directory")
+        verify_inputs()
+        receipt = {"binding": binding, "kind": name, **collect()}
+        verify_inputs()
+        write(destination, {"receipt": receipt, "authentication": mac(key, receipt)})
+        report = judge(spec, receipt)
+        return {**report, "binding": binding}, int(report["verdict"] != "pass")
+
+    scip_spec = config.get("scip")
+    scip_report = None
+    handler_resolution = {}
     admitted = []
+    evidence_used = {}
     for role, issuer in issuers.items():
         envelope = evidence.verify((work / f"{role}.json").read_bytes(), key, [issuer], binding)
         evidence.validate_rows(role, envelope["facts"], envelope["closed"], envelope["unresolved"])
         admitted.append(worker_evidence(envelope))
+        evidence_used[role] = {
+            "producer": envelope["producer"],
+            "artifact_sha256": envelope["artifact_sha256"],
+            "completeness_witnesses": envelope["closed"],
+        }
+        if not envelope["closed"]:
+            evidence_used[role]["gap"] = "no scoped completeness witness"
+        if role == "static" and scip_spec is not None:
+            locations = {}
+            producers.discover(files, adapters, locations)
+            scip_report, handler_resolution = scip.resolve(
+                scip_spec, args.config.parent, source_id, files, locations,
+                [row["args"] for row in envelope["facts"]],
+            )
     targets = [surface(*row.split(" ", 1), template=True) for row in config.get("targets", [])]
     exemptions = [
         [surface(*row["surface"].split(" ", 1), template=True), row["cell"], row["reason"]]
@@ -203,6 +272,7 @@ def run_locked(args):
     result = {
         "verdict": verdict,
         "binding": binding,
+        "coverage_evidence": evidence_used,
         "findings": [
             {"surface": f"{method} {path}", "cell": cell, "static_support": static,
              "runtime_support": runtime, "static_complete": sc, "runtime_complete": rc,
@@ -213,9 +283,35 @@ def run_locked(args):
         "obsolete_exemptions": obsolete,
         "unresolved": blind,
     }
+    if scip_report is not None:
+        gaps = [
+            {"surface": f"{method} {path}", **row}
+            for (method, path), rows in handler_resolution.items()
+            for row in rows if "unresolved" in row
+        ]
+        result["scip"] = {**scip_report, "unresolved": gaps}
+        for finding in result["findings"]:
+            method, path = finding["surface"].split(" ", 1)
+            finding["handler_resolution"] = handler_resolution.get((method, path), [])
+        if gaps:
+            result["verdict"] = "fail"
+    for name, (judge, spec, _) in checks.items():
+        receipt = None
+        destination = work / f"{name}.json"
+        if destination.exists():
+            stored = evidence.parse(destination.read_bytes())
+            receipt = stored["receipt"]
+            if (
+                receipt["binding"] != binding or receipt.get("kind") != name
+                or not hmac.compare_digest(stored["authentication"], mac(key, receipt))
+            ):
+                raise ValueError(f"{name} evidence failed run authentication")
+        result[name] = judge(spec, receipt)
+        if result[name]["verdict"] != "pass":
+            result["verdict"] = "fail"
     if args.command == "explain" and args.surface is not None and not result["findings"]:
         raise ValueError("surface is outside the judgment universe")
-    return result, int(args.command == "gate" and verdict == "fail")
+    return result, int(args.command == "gate" and result["verdict"] == "fail")
 
 
 def main():
@@ -224,7 +320,7 @@ def main():
     parser.add_argument("--config", type=Path, default=Path("capcov.toml"))
     parser.add_argument("--work", type=Path, default=Path(".capcov"))
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("discover", "check", "gate"):
+    for command in ("discover", "check", "gate", "outcomes", "replay"):
         commands.add_parser(command)
     observe = commands.add_parser("observe")
     observe.add_argument("--har", type=Path)

@@ -137,6 +137,7 @@
   _ _ -> false)
 
 (define cc.scope-witness
+  "static" [Source Policy] -> ["static_surface" [Source Policy] "route-profile-inventory/v1"]
   "static" Scope -> ["static_surface" Scope "go-query-inventory/v1"]
   "observe" Scope -> ["runtime_surface" Scope "har-capture-inventory/v1"])
 

@@ -1,4 +1,5 @@
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 
 from capcov import evidence
@@ -65,6 +67,168 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(explained[0]["static_support"][0][1], "archiveNote")
         self.assertTrue(explained[0]["runtime_complete"])
         self.assertEqual(self.cli("gate", status=1), report)
+
+    def test_replay_detects_a_behavioral_regression_on_a_covered_route(self):
+        class Notes(BaseHTTPRequestHandler):
+            favorited = False
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(evidence.canonical({"favorited": self.favorited}))
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Notes)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = str(server.server_port)
+        raw = self.har.read_bytes()
+        updated = raw.replace(b"18431", port.encode())
+        self.har.write_bytes(updated)
+        self.config.write_text(self.config.read_text().replace("18431", port).replace(
+            evidence.digest(raw), evidence.digest(updated),
+        ) + """
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Archive behavior has its own test."
+
+[replay.cases.anonymous-read]
+method = "GET"
+path = "/notes"
+status = 200
+json = {"/favorited" = false}
+""")
+        self.prepare()
+        self.assertEqual(self.cli("gate", status=1)["replay"]["verdict"], "unresolved")
+        self.assertEqual(self.cli("replay")["verdict"], "pass")
+        self.assertEqual(self.cli("gate")["verdict"], "pass")
+
+        Notes.favorited = True
+        other = self.work.with_name("regression")
+        self.prepare(work=other)
+        self.cli("replay", work=other, status=1)
+        self.cli("gate", work=other, status=1)
+        report = self.cli("explain", "GET /notes", work=other)
+        self.assertEqual(report["findings"][0]["cell"], "both")
+        self.assertEqual(report["replay"]["findings"][0]["checks"][1], {
+            "field": "json", "pointer": "/favorited", "expected": False,
+            "observed": True, "match": False,
+        })
+
+    def test_required_outcomes_pass_and_fail_with_fresh_evidence(self):
+        runner = self.example / "run-tests.py"
+        runner.write_text(
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['CAPCOV_JUNIT']).write_text("
+            "'<testsuite><testcase classname=\"notes\" name=\"archive\"/></testsuite>')\n"
+        )
+        with self.config.open("a") as config:
+            config.write(f"""
+[[exemptions]]
+surface = "POST /notes/{{id}}/archive"
+cell = "static_only"
+reason = "Archive behavior has its own test."
+
+[outcomes]
+command = [{json.dumps(sys.executable)}, "run-tests.py"]
+required = {{archive = ["notes::archive"]}}
+""")
+        self.prepare()
+        self.assertEqual(self.cli("gate", status=1)["outcomes"]["verdict"], "unresolved")
+        self.assertEqual(self.cli("outcomes")["findings"][0]["tests"][0]["status"], "passed")
+        self.assertEqual(self.cli("gate")["outcomes"]["verdict"], "pass")
+
+        policy = self.config.read_text()
+        self.config.write_text(policy.replace("notes::archive", "notes::missing"))
+        other = self.work.with_name("other")
+        self.prepare(work=other)
+        self.assertEqual(self.cli("outcomes", work=other, status=1)["verdict"], "fail")
+        self.assertEqual(
+            self.cli("gate", work=other, status=1)["outcomes"]["findings"][0]["tests"][0]["status"],
+            "missing",
+        )
+
+    def test_mixed_profiles_with_unclassified_registration(self):
+        (self.example / "routes.py").write_text(
+            'register(get, "/health", health)\nregister(get, dynamic_path, health)\n'
+        )
+        with self.config.open("a") as config:
+            config.write("""
+[[adapters]]
+name = "treesitter-routes"
+language = "python"
+globs = ["*.py"]
+suffixes = [".py"]
+query = '''
+(call
+  function: (identifier) @register
+  arguments: (argument_list (identifier) @method . (string) @path . (identifier) @handler)
+  (#eq? @register "register")) @route
+'''
+candidate_query = '''
+(call function: (identifier) @register (#eq? @register "register")) @route
+'''
+""")
+        envelope = self.cli("discover")
+        self.assertEqual(envelope["closed"], [])
+        self.assertIn(["unclassified-route-call", "routes.py", 2], envelope["unresolved"])
+        self.assertIn(
+            {"rel": "static_surface", "args": [["GET", "/health"], "health", "routes.py", 1]},
+            envelope["facts"],
+        )
+        self.assertEqual(len(envelope["facts"]), 4)
+
+    def test_scip_resolves_across_files_and_rejects_changed_index(self):
+        entry = self.example / "main.go"
+        entry.write_text(entry.read_text().replace(
+            "func listNotes(", "func oldListNotes(",
+        ))
+        (self.example / "handlers.go").write_text("package main\n\nfunc listNotes() {}\n")
+        snapshot, _ = evidence.snapshot(self.example, ["*.go", "go.mod"])
+
+        def occurrences(file, role):
+            lines = (self.example / file).read_text().splitlines()
+            return [
+                {"range": [line, text.index(name), text.index(name) + len(name)],
+                 "symbol": f"scip-go gomod example . notes/{name}().", "symbol_roles": role}
+                for line, text in enumerate(lines)
+                for name in ("listNotes", "createNote", "archiveNote")
+                if name in text and text.lstrip().startswith("func " if role else "route(")
+            ]
+
+        index = self.example / "index.scip.json"
+        data = evidence.canonical({"documents": [
+            {"relative_path": "main.go", "occurrences": occurrences("main.go", 0) + occurrences("main.go", 1)},
+            {"relativePath": "handlers.go", "occurrences": occurrences("handlers.go", 1)},
+        ]})
+        index.write_bytes(data)
+        config = re.sub(
+            r'recorded_source_sha256 = "[^"]+"',
+            f'recorded_source_sha256 = "{snapshot}"',
+            self.config.read_text(),
+        )
+        self.config.write_text(config + f"""
+[scip]
+path = "index.scip.json"
+sha256 = "{evidence.digest(data)}"
+source_sha256 = "{snapshot}"
+columns = "utf8"
+""")
+        self.prepare()
+        explanation = self.cli("explain", "GET /notes")
+        self.assertEqual(explanation["scip"]["unresolved"], [])
+        self.assertEqual(
+            explanation["findings"][0]["handler_resolution"][0]["definitions"],
+            [{"file": "handlers.go", "line": 3, "byte_column": 5}],
+        )
+        index.write_bytes(data + b"\n")
+        self.assertEqual(self.cli("check", status=2)["operational_failure"], "SCIP index digest mismatch")
 
     def test_four_cells_and_obsolete_exemption(self):
         self.config.write_text('targets = ["GET /neither"]\n' + self.config.read_text() + '''

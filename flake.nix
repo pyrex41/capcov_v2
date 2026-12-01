@@ -33,7 +33,7 @@
             build-system = [ pkgs.python313Packages.setuptools ];
             pythonImportsCheck = [ "tree_sitter_go" ];
           };
-          python = pkgs.python313.withPackages (ps: [ ps.tree-sitter goGrammar ]);
+          python = pkgs.python313.withPackages (ps: [ ps.tree-sitter ps.tree-sitter-language-pack goGrammar ]);
           shen-jit = pkgs.stdenvNoCC.mkDerivation {
             pname = "shen-jit";
             version = "0.13";

@@ -46,3 +46,81 @@ reason = "Archive is exercised by a separate suite."
 An exemption becomes obsolete once its surface is exercised, and the gate fails until the exemption is removed. See the [evidence and protocol reference](docs/evidence.md) for the authority and completeness rules.
 
 The Go/HAR fixture comes from CapCov commit `2deb6c8d730a2b2b335f842dfd09e7076e7c8303`. Its [MIT license](examples/go-har/LICENSE) is included.
+
+### Discover routes in multiple languages
+
+Add one `[[adapters]]` entry per discovery profile. A profile sets `name = "treesitter-routes"`,
+`language`, `globs`, and `suffixes`. Its Tree-sitter `query` captures
+`@route`, `@path`, and `@handler` once per match. Use `@method` for a separate
+verb, or put the verb and path in one string literal as in the Go example.
+Set `candidate_query` to capture potential registrations as `@route`, including
+registrations the narrower query cannot classify. Both queries capture the
+same syntax node for a matched registration.
+
+All profile globs contribute to the source snapshot. The combined inventory
+is complete only when every profile finishes without gaps. The witness covers
+the configured source and policy, including the queries that define each
+profile's discovery scope.
+
+### Resolve handlers with SCIP
+
+Export a SCIP index for the exact configured source snapshot with
+`scip print --json`. Include files containing handler definitions in the
+profile globs. Configure the export relative to the TOML file.
+
+```toml
+[scip]
+path = "index.scip.json"
+sha256 = "<SHA-256 of the JSON export>"
+source_sha256 = "<source_sha256 from the discovery binding>"
+columns = "utf8" # Set to utf8, utf16, or utf32 as emitted by the indexer.
+```
+
+`check` and `explain` show the index digest and link an exact captured handler
+reference to its unique indexed definition in the snapshot. Missing or ambiguous
+references and definitions appear as unresolved and fail the gate when SCIP is
+configured. A changed source binding or index digest is an operational failure.
+SCIP resolution uses built-in discovery and resolves source locations without
+granting completeness to the static inventory.
+
+### Require test outcomes
+
+Declare the exact JUnit case IDs required for an outcome. The command runs from
+the config directory and must write new JUnit XML to `CAPCOV_JUNIT`. Include its
+source and any test inputs in the snapshot globs.
+
+```toml
+[outcomes]
+command = ["sh", "-c", 'python -m pytest --junitxml="$CAPCOV_JUNIT"']
+required = { archive = ["tests.test_notes::test_archive"] }
+```
+
+After `discover`, run `outcomes` with the same config and work directory.
+CapCov binds the JUnit digest and case statuses to the current run. A required
+case must appear exactly once and pass, and the test command must exit zero.
+`gate` requires this evidence when outcomes are configured. `check` and
+`explain` show the missing, ambiguous, skipped, failed, or passing cases.
+
+### Replay HTTP cases
+
+Start the candidate service at `[observe].origin` with the state your cases
+expect. Describe the request and the expected response in the run policy.
+
+```toml
+[replay.cases.anonymous-read]
+method = "GET"
+path = "/notes"
+status = 200
+json = {"/favorited" = false}
+```
+
+After `discover`, run `replay` with the same config and work directory.
+Cases run in declaration order, against the configured origin, without
+following redirects. A case can include a `request_json` body. Response
+assertions use JSON pointers, or an empty pointer for the whole JSON value.
+Include only fields suitable for CI logs. CapCov stores the selected values
+and a body digest for JSON assertions. Supply service fixtures and reset state
+before each run so the selected cases receive the intended starting state.
+
+`gate` requires replay evidence when cases are configured. `explain` shows
+expected and observed values, absent fields, and failed observations.

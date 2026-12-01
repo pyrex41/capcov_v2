@@ -23,7 +23,7 @@ The host issues evidence using a private per-work-directory HMAC key. Keep the w
 
 | Producer class | Relation and arguments | Completeness predicate and scope |
 | --- | --- | --- |
-| `static` | `static_surface` with `[[method, template], handler, file, line]` | `go-query-inventory/v1`, scoped to `[source_sha256]`. |
+| `static` | `static_surface` with `[[method, template], handler, file, line]` | `go-query-inventory/v1`, scoped to `[source_sha256]` for the legacy Go adapter. Configured profile inventories use `route-profile-inventory/v1`, scoped to `[source_sha256, policy_sha256]`. |
 | `observe` | `runtime_surface` with `[[method, path], status]` | `har-capture-inventory/v1`, scoped to `[run_id, scheme, host, port]`. |
 
 The kernel verifies the relation, argument types, predicate, and exact scope for the authenticated role. A blind spot prevents the affected producer from issuing a closure witness. A positive fact establishes presence. Absent facts establish absence only under a matching witness. If either side is unknown, the corresponding cell is `unresolved`. When both sides are known, the kernel applies these rules.
@@ -50,3 +50,17 @@ The Python host supervises one Shen/JIT process per session. The process accepts
 A judgment request is `["judge", budget, [static_scope, runtime_scope], static, runtime, targets, exemptions]`. Each role's evidence is `[role, rows, witnesses, unresolved]`, with fact rows encoded as `[relation, args]` and witnesses as `[relation, scope_args, predicate]`. Each target is `[method, path]` and each exemption is `[target, cell, reason]`.
 
 The response is `["ok", [verdict, findings, obsolete_exemptions, unresolved]]` or `["error", reason]`. Findings are `[target, cell, static_rows, runtime_rows, static_complete, runtime_complete, exemption_or_null]`. An `["echo", payload]` request returns `["ok", payload]` for transport checks. Inference limits are calculated relative to the start of each judgment. On timeout, inference exhaustion, process death, or a transport error, the host discards the worker, starts a clean one, and reports an operational failure for that request.
+
+## CI judgment evidence
+
+Coverage judgments include the admitted producer identities, artifact digests,
+and completeness witnesses. Missing witnesses and worker-reported blind spots
+remain visible even when the surface inventory is empty.
+
+Configured outcome and replay checks publish separate immutable receipts. Each
+receipt includes its kind and the current binding and is authenticated with the
+work directory key. Outcome receipts retain the test command exit status, JUnit
+digest, and observed case statuses. Replay receipts retain HTTP status, selected
+JSON values and the body digest when applicable, or a reason observation failed.
+The gate checks the receipt against the same policy and run. An absent or
+inconclusive required check blocks a pass.
