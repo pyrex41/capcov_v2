@@ -1,0 +1,52 @@
+# CapCov evidence and worker protocol
+
+`capcov-evidence/v1` is a UTF-8 JSON object with exactly these fields.
+
+| Field | Contract |
+| --- | --- |
+| `format` | Literal `capcov-evidence/v1`. |
+| `producer` | Object with `class`, `name`, `version`, and lowercase hex `binary_sha256`. Built-in digests identify their producer module. Executable plugin digests identify the bytes invoked by the host. |
+| `binding` | Object with `source_sha256`, sorted unique `source_patterns`, `verification` set to `exact`, `policy_sha256`, `run_id`, and `nonce`. |
+| `artifact_sha256` | SHA-256 of the HAR bytes for runtime evidence, or null for static evidence. |
+| `facts` | Array of objects containing `rel` and `args`. |
+| `closed` | Array of objects containing `rel`, `scope_args`, and `predicate`. |
+| `unresolved` | Array of `[kind, file, line]` triples. File and line are both null when unavailable. Lines are one-based. |
+| `authentication` | Lowercase hex HMAC-SHA-256, computed over the canonical body with this field omitted. |
+
+Canonical encoding uses sorted object keys, compact separators, UTF-8 characters without ASCII escaping, and one terminating LF for stored documents. The MAC excludes the LF. Duplicate keys and non-finite values are invalid. Arrays of facts, closure witnesses, and unresolved findings are sorted by their canonical byte strings and deduplicated. For an unchanged authenticated run and inputs, rerunning the same producer yields the same envelope bytes.
+
+The source digest is SHA-256 of the canonical sorted array of `[relative POSIX path, SHA-256(file bytes)]` pairs. The policy digest is SHA-256 of the exact TOML bytes. `discover` creates a 32-byte random nonce and derives the run ID by hashing the raw nonce bytes. Discovery and observation share the resulting binding. The host authenticates both envelopes against the run ticket before forwarding any facts to the worker.
+
+## Authority and scope
+
+The host issues evidence using a private per-work-directory HMAC key. Keep the work directory under the account that runs CapCov. Anyone with access to the key can issue evidence for that directory. A producer name, class, or digest appearing in an envelope never grants authority by itself.
+
+| Producer class | Relation and arguments | Completeness predicate and scope |
+| --- | --- | --- |
+| `static` | `static_surface` with `[[method, template], handler, file, line]` | `go-query-inventory/v1`, scoped to `[source_sha256]`. |
+| `observe` | `runtime_surface` with `[[method, path], status]` | `har-capture-inventory/v1`, scoped to `[run_id, scheme, host, port]`. |
+
+The kernel verifies the relation, argument types, predicate, and exact scope for the authenticated role. A blind spot prevents the affected producer from issuing a closure witness. A positive fact establishes presence. Absent facts establish absence only under a matching witness. If either side is unknown, the corresponding cell is `unresolved`. When both sides are known, the kernel applies these rules.
+
+| Static | Runtime | Cell |
+| --- | --- | --- |
+| Present | Present | `both` |
+| Present | Absent | `static_only` |
+| Absent | Present | `runtime_only` |
+| Absent | Absent | `neither` |
+
+A gap requires a matching exemption for the gate to pass. Obsolete exemptions, unresolved findings, and missing closure block a pass. Explanations report supporting rows, whether each side was complete, and any applicable exemption.
+
+## Executable producers
+
+Configure `[plugins.static]` or `[plugins.observe]` with `name`, numeric three-part `version`, `path` relative to the config, and lowercase hex `sha256`. The registration grants one role to an explicitly trusted executable. Register self-contained programs or programs whose interpreter and dependencies are part of the trusted environment.
+
+The host invokes a temporary copy of the exact registered bytes with a minimal environment. The plugin reads one JSON object from stdin and writes one unsigned evidence object to stdout. The input has `format = "capcov-producer/v1"`, the expected `producer`, the current `binding`, `scope_args`, and `files` mapping relative paths to base64 source bytes. The runtime producer also receives `har`, the base64 capture bytes. Return the standard evidence body without `authentication` or `artifact_sha256`. The host validates the role and binding, checks the source again, adds the capture digest, and seals the envelope. Plugins have the access of the invoking user.
+
+## Worker transport
+
+The Python host supervises one Shen/JIT process per session. The process accepts LF-delimited UTF-8 JSON frames up to 1 MiB. Each frame is data decoded by Shen's JSON library. Worker output uses the same framing.
+
+A judgment request is `["judge", budget, [static_scope, runtime_scope], static, runtime, targets, exemptions]`. Each role's evidence is `[role, rows, witnesses, unresolved]`, with fact rows encoded as `[relation, args]` and witnesses as `[relation, scope_args, predicate]`. Each target is `[method, path]` and each exemption is `[target, cell, reason]`.
+
+The response is `["ok", [verdict, findings, obsolete_exemptions, unresolved]]` or `["error", reason]`. Findings are `[target, cell, static_rows, runtime_rows, static_complete, runtime_complete, exemption_or_null]`. An `["echo", payload]` request returns `["ok", payload]` for transport checks. Inference limits are calculated relative to the start of each judgment. On timeout, inference exhaustion, process death, or a transport error, the host discards the worker, starts a clean one, and reports an operational failure for that request.

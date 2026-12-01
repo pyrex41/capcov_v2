@@ -1,0 +1,261 @@
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from capcov import evidence
+from capcov.worker import Worker, WorkerFailure
+
+HERE = Path(__file__).resolve().parents[1]
+EXAMPLE = HERE / "examples/go-har"
+
+
+class Pipeline(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.example = Path(temp.name) / "example"
+        shutil.copytree(EXAMPLE, self.example, copy_function=shutil.copyfile)
+        for directory in [self.example, *self.example.rglob("*/")]:
+            directory.chmod(0o700)
+        self.work = Path(temp.name) / "run"
+        self.config = self.example / "capcov.toml"
+        self.har = self.example / "e2e/run.har"
+
+    def cli(self, *command, status=0, work=None):
+        run = subprocess.run(
+            [sys.executable, "-m", "capcov", "--config", str(self.config),
+             "--work", str(work or self.work), *map(str, command)],
+            capture_output=True, cwd=HERE,
+        )
+        self.assertEqual(run.returncode, status, run.stderr.decode())
+        return json.loads(run.stderr.splitlines()[-1] if status == 2 else run.stdout)
+
+    def prepare(self, *, work=None):
+        self.cli("discover", work=work)
+        self.cli("observe", "--har", self.har, work=work)
+
+    def rewrite_har(self, entries):
+        old = self.har.read_bytes()
+        new = evidence.canonical({"log": {"entries": entries}})
+        self.har.write_bytes(new)
+        self.config.write_text(self.config.read_text().replace(
+            hashlib.sha256(old).hexdigest(), hashlib.sha256(new).hexdigest()))
+
+    @staticmethod
+    def request(method, path):
+        return {"request": {"method": method, "url": "http://127.0.0.1:18431" + path},
+                "response": {"status": 200}}
+
+    def test_reference_example(self):
+        self.prepare()
+        report = self.cli("check")
+        self.assertEqual({f["surface"]: f["cell"] for f in report["findings"]}, {
+            "GET /notes": "both", "POST /notes": "both", "POST /notes/{id}/archive": "static_only"
+        })
+        explained = self.cli("explain", "POST /notes/{id}/archive")["findings"]
+        self.assertEqual(len(explained), 1)
+        self.assertEqual(explained[0]["static_support"][0][1], "archiveNote")
+        self.assertTrue(explained[0]["runtime_complete"])
+        self.assertEqual(self.cli("gate", status=1), report)
+
+    def test_four_cells_and_obsolete_exemption(self):
+        self.config.write_text('targets = ["GET /neither"]\n' + self.config.read_text() + '''
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Known missing archive scenario"
+''')
+        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes/12/archive"),
+                          self.request("GET", "/unknown")])
+        self.prepare()
+        report = self.cli("gate", status=1)
+        self.assertEqual({f["surface"]: f["cell"] for f in report["findings"]}, {
+            "GET /neither": "neither", "GET /notes": "both", "POST /notes": "static_only",
+            "POST /notes/{id}/archive": "both", "GET /unknown": "runtime_only",
+        })
+        self.assertEqual(report["obsolete_exemptions"][0][0], ["POST", "/notes/{id}/archive"])
+
+    def test_exemption_allows_known_gap(self):
+        self.config.write_text(self.config.read_text() + '''
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Known missing archive scenario"
+''')
+        self.prepare()
+        self.assertEqual(self.cli("gate")["verdict"], "pass")
+
+    def test_no_runtime_witness(self):
+        self.config.write_text(self.config.read_text().replace("complete = true", "complete = false"))
+        self.prepare()
+        finding, = self.cli("explain", "POST /notes/{id}/archive")["findings"]
+        self.assertEqual(finding["cell"], "unresolved")
+        self.assertFalse(finding["runtime_complete"])
+        self.assertEqual(self.cli("gate", status=1)["verdict"], "fail")
+
+    def test_go_blind_spot_prevents_static_negation(self):
+        path = self.example / "main.go"
+        path.write_text(path.read_text().replace('route("POST /notes", createNote)', 'route(os.Getenv("PATTERN"), createNote)'))
+        old_source, = re.findall(r'recorded_source_sha256 = "([a-f0-9]+)"', self.config.read_text())
+        current_source = evidence.snapshot(self.example, ["*.go", "go.mod"])[0]
+        self.config.write_text(self.config.read_text().replace(old_source, current_source))
+        self.prepare()
+        finding, = self.cli("explain", "POST /notes")["findings"]
+        self.assertEqual(finding["cell"], "unresolved")
+        self.assertFalse(finding["static_complete"])
+        self.assertIn("unclassified-route-call", [row[0] for row in self.cli("check")["unresolved"]])
+
+    def test_evidence_is_deterministic_within_run(self):
+        self.prepare()
+        before = {role: (self.work / f"{role}.json").read_bytes() for role in ("static", "observe")}
+        self.prepare()
+        self.assertEqual(before, {role: (self.work / f"{role}.json").read_bytes() for role in before})
+
+    def test_tampered_forged_and_mismatched_evidence(self):
+        self.prepare()
+        observed = self.work / "observe.json"
+        original = observed.read_bytes()
+        altered = evidence.parse(original)
+        altered["facts"] = []
+        observed.write_bytes(evidence.canonical(altered) + b"\n")
+        self.assertIn("authentication", self.cli("check", status=2)["operational_failure"])
+
+        # Keep the genuine privileged producer fields and substitute an invented credential.
+        altered["authentication"] = "a" * 64
+        observed.write_bytes(evidence.canonical(altered) + b"\n")
+        self.assertIn("authentication", self.cli("check", status=2)["operational_failure"])
+
+        observed.write_bytes(original)
+        ticket = evidence.parse((self.work / "run.json").read_bytes())["binding"]
+        key = (self.work / "key").read_bytes()
+        recorded = evidence.parse(original)
+        for field in ("run_id", "source_sha256"):
+            wrong = evidence.seal(key, recorded["producer"], {**ticket, field: "a" * 64})
+            observed.write_bytes(evidence.canonical(wrong) + b"\n")
+            self.assertIn("binding mismatch", self.cli("check", status=2)["operational_failure"])
+
+        observed.write_bytes(original)
+        (self.example / "main.go").write_bytes(b"package changed\n")
+        self.assertIn("snapshot", self.cli("gate", status=2)["operational_failure"])
+
+    def test_literal_priority_and_template_ambiguity(self):
+        go = self.example / "main.go"
+        go.write_text(go.read_text().replace('route("GET /notes", listNotes)', '''
+            route("GET /notes", listNotes)
+            route("GET /notes/{id}", listNotes)
+            route("GET /{group}/active", listNotes)
+            route("GET /notes/latest", listNotes)
+        '''))
+        old, = re.findall(r'recorded_source_sha256 = "([a-f0-9]+)"', self.config.read_text())
+        current = evidence.snapshot(self.example, ["*.go", "go.mod"])[0]
+        self.config.write_text(self.config.read_text().replace(old, current))
+        self.rewrite_har([self.request("GET", "/notes/latest"), self.request("GET", "/notes/active")])
+        self.prepare()
+        report = self.cli("gate", status=1)
+        findings = {row["surface"]: row for row in report["findings"]}
+        self.assertEqual(findings["GET /notes/latest"]["cell"], "both")
+        self.assertEqual(findings["GET /notes/{id}"]["cell"], "unresolved")
+        self.assertIn(["ambiguous-route-match", ["GET", "/notes/active"]], report["unresolved"])
+
+    def test_recorded_capture_rejects_another_source(self):
+        source = self.example / "main.go"
+        source.write_bytes(source.read_bytes() + b"\n// different source\n")
+        self.cli("discover")
+        error = self.cli("observe", "--har", self.har, status=2)
+        self.assertIn("recorded HAR source snapshot mismatch", error["operational_failure"])
+
+    def test_registered_executable_plugin(self):
+        path = self.example / "plugin"
+        path.write_text(f"#!{sys.executable}\n" + '''
+import json
+import sys
+
+request = json.load(sys.stdin)
+assert "main.go" in request["files"]
+assert request["format"] == "capcov-producer/v1"
+json.dump({
+    "format": "capcov-evidence/v1",
+    "producer": request["producer"],
+    "binding": request["binding"],
+    "facts": [{"rel": "static_surface", "args": [["GET", "/notes"], "listNotes", "main.go", 19]}],
+    "closed": [],
+    "unresolved": [],
+}, sys.stdout)
+''')
+        self.config.write_text(self.config.read_text() + f'''
+[plugins.static]
+name = "fixture-plugin"
+version = "1.0.0"
+path = "plugin"
+sha256 = "{hashlib.sha256(path.read_bytes()).hexdigest()}"
+''')
+        self.prepare()
+        finding, = self.cli("explain", "GET /notes")["findings"]
+        self.assertEqual(finding["cell"], "both")
+        self.assertFalse(finding["static_complete"])
+        self.assertEqual(self.cli("gate", status=1)["verdict"], "fail")
+        path.write_text(path.read_text() + "\n# changed")
+        error = self.cli("discover", status=2)
+        self.assertIn("plugin executable digest mismatch", error["operational_failure"])
+
+    def test_source_change_after_capture_prevents_publication(self):
+        self.cli("discover")
+        source = self.example / "main.go"
+        script = ("import os, pathlib, shutil, sys;"
+                  "shutil.copyfile(sys.argv[1], os.environ['CAPCOV_HAR']);"
+                  "pathlib.Path(sys.argv[2]).write_text('package mutated\\n')")
+        report = self.cli("observe", "--capture", sys.executable, "-c", script, self.har, source, status=2)
+        self.assertIn("source snapshot mismatch", report["operational_failure"])
+        self.assertFalse((self.work / "observe.json").exists())
+
+
+class Supervision(unittest.TestCase):
+    def test_unicode_and_independent_requests(self):
+        with Worker() as worker:
+            pid = worker.process.pid
+            self.assertEqual(worker.request(["echo", 'café 🐊 "別"\n']), 'café 🐊 "別"\n')
+            self.assertEqual(worker.request(["echo", ["別", 2]]), ["別", 2])
+            self.assertEqual(worker.process.pid, pid)
+
+    def test_timeout_restarts_real_worker(self):
+        with Worker() as worker:
+            original = worker.process
+            os.kill(original.pid, signal.SIGSTOP)
+            with self.assertRaisesRegex(WorkerFailure, "timeout"):
+                worker.request(["echo", "stopped"], timeout=0.1)
+            self.assertIsNotNone(original.poll())
+            self.assertEqual(worker.request(["echo", "recovered"]), "recovered")
+
+    def test_inference_exhaustion_restarts_real_worker(self):
+        static = ["static", [], [["static_surface", ["source"], "go-query-inventory/v1"]], []]
+        runtime = ["observe", [], [["runtime_surface", ["run"], "har-capture-inventory/v1"]], []]
+        args = [[["source"], ["run"]], static, runtime, [["GET", "/test"]], []]
+        with Worker() as worker:
+            original = worker.process
+            with self.assertRaisesRegex(WorkerFailure, "inference"):
+                worker.request(["judge", 0, *args])
+            self.assertIsNotNone(original.poll())
+            self.assertEqual(worker.request(["judge", 1000, *args])[1][0][1], "neither")
+
+    def test_worker_rejects_role_and_completeness_violation(self):
+        context = [["source"], ["run"]]
+        no_runtime = ["observe", [], [], []]
+        static_witness = ["static_surface", ["source"], "go-query-inventory/v1"]
+        with Worker() as worker:
+            against_policy = [
+                ("producer role", no_runtime),
+                ("evidence rows", ["static", [["runtime_surface", [["GET", "/x"], 200]]], [], []]),
+                ("completeness", ["static", [], [static_witness], [["blind", "x", 1]]]),
+                ("completeness", ["static", [], [["static_surface", ["other"], "go-query-inventory/v1"]], []]),
+            ]
+            for reason, invalid_static in against_policy:
+                with self.subTest(reason=reason), self.assertRaisesRegex(WorkerFailure, reason):
+                    worker.request(["judge", 1000, context, invalid_static, no_runtime, [], []])

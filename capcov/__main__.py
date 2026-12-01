@@ -1,0 +1,240 @@
+"""CapCov's source-bound evidence pipeline."""
+
+import argparse
+import fcntl
+import hmac
+import os
+from pathlib import Path
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+from . import evidence, plugin, producers
+from .http import origin, surface
+from .worker import Worker, WorkerFailure
+
+
+def write(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(evidence.canonical(value) + b"\n")
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def mac(key, ticket):
+    return hmac.digest(key, b"capcov-run/v1\0" + evidence.canonical(ticket), "sha256").hex()
+
+
+def local_key(path, create):
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        try:
+            descriptor = os.open(path, flags | os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(secrets.token_bytes(32))
+    with os.fdopen(os.open(path, flags | os.O_RDONLY), "rb") as stream:
+        entry = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_mode & 0o077
+                or entry.st_uid != os.geteuid() or entry.st_size != 32):
+            raise ValueError("run key must be a private 32-byte file owned by the current user")
+        key = stream.read(33)
+    if len(key) != 32:
+        raise ValueError("invalid run key size")
+    return key
+
+
+def project(path):
+    config_bytes = path.read_bytes()
+    config = tomllib.loads(config_bytes.decode("utf-8"))
+    adapter, = config["adapters"]
+    if adapter["name"] != "treesitter-routes" or adapter["language"] != "go":
+        raise ValueError("the built-in discovery adapter expects Go Tree-sitter routes")
+    root = path.parent / config["capcov"]["source"]
+    patterns = sorted(set(adapter["globs"]))
+    source_id, files = evidence.snapshot(root, patterns)
+    expected_origin = origin(config["observe"]["origin"])
+    return config, evidence.digest(config_bytes), adapter, root, patterns, source_id, files, expected_origin
+
+
+def capture(args, config, source_id):
+    if args.capture:
+        if args.har:
+            raise ValueError("choose a capture command or a recorded HAR")
+        with tempfile.TemporaryDirectory() as temp:
+            har = Path(temp) / "run.har"
+            try:
+                subprocess.run(
+                    args.capture, check=True, env={**os.environ, "CAPCOV_HAR": str(har)},
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError("capture command timed out") from exc
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(f"capture command exited with status {exc.returncode}") from exc
+            return har.read_bytes()
+    if not args.har:
+        raise ValueError("observe requires --har or --capture")
+    data = args.har.read_bytes()
+    if evidence.digest(data) != config["observe"].get("recorded_sha256"):
+        raise ValueError("recorded HAR is outside the configured capture binding")
+    if source_id != config["observe"].get("recorded_source_sha256"):
+        raise ValueError("recorded HAR source snapshot mismatch")
+    return data
+
+
+def worker_evidence(envelope):
+    facts = [[row["rel"], row["args"]] for row in envelope["facts"]]
+    closed = [[row["rel"], row["scope_args"], row["predicate"]] for row in envelope["closed"]]
+    return [envelope["producer"]["class"], facts, closed, envelope["unresolved"]]
+
+
+def run(args):
+    if args.command == "discover":
+        args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = args.work.stat()
+    if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
+        raise ValueError("work directory must be owned by the current user and protected from other writers")
+    with (args.work / "lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run_locked(args)
+
+
+def run_locked(args):
+    config, policy, adapter, root, patterns, source_id, files, expected_origin = project(args.config)
+    work = args.work
+    ticket_path = work / "run.json"
+
+    def verify_inputs():
+        evidence.verify_snapshot(root, patterns, source_id)
+        if evidence.digest(args.config.read_bytes()) != policy:
+            raise ValueError("policy changed during the request")
+
+    specs = config.get("plugins", {})
+    if set(specs) - {"static", "observe"}:
+        raise ValueError("unsupported plugin role")
+    issuers = {"static": producers.STATIC, "observe": producers.OBSERVE}
+    for role, spec in specs.items():
+        issuers[role] = plugin.identity(role, spec)
+    key = local_key(work / "key", args.command == "discover")
+    if args.command == "discover" and not ticket_path.exists():
+        nonce = secrets.token_hex(32)
+        binding = {
+            "source_sha256": source_id, "source_patterns": patterns, "verification": "exact",
+            "policy_sha256": policy, "run_id": evidence.digest(bytes.fromhex(nonce)), "nonce": nonce,
+        }
+        write(ticket_path, {"binding": binding, "authentication": mac(key, binding)})
+    ticket = evidence.parse(ticket_path.read_bytes())
+    binding = ticket["binding"]
+    if not hmac.compare_digest(ticket["authentication"], mac(key, binding)):
+        raise ValueError("run authentication failed")
+    if binding["source_sha256"] != source_id or binding["policy_sha256"] != policy:
+        raise ValueError("source snapshot or policy mismatch, use a new run directory")
+    static_scope = [source_id]
+    runtime_scope = [binding["run_id"], *expected_origin]
+    if args.command in {"discover", "observe"}:
+        role = "static" if args.command == "discover" else "observe"
+        identity = issuers[role]
+        destination = work / f"{role}.json"
+        if role == "observe" and args.capture and destination.exists():
+            raise ValueError("runtime evidence already published, use a new run directory")
+        if role == "static":
+            relation, scope, witness = "static_surface", static_scope, "go-query-inventory/v1"
+            complete, har = True, None
+        else:
+            relation, scope, witness = "runtime_surface", runtime_scope, "har-capture-inventory/v1"
+            complete, har = config["observe"].get("complete") is True, capture(args, config, source_id)
+        if role in specs:
+            spec = specs[role]
+            body = plugin.collect({**spec, "path": args.config.parent / spec["path"]},
+                                  identity, binding, scope, files, har)
+            facts, closed, blind = body["facts"], body["closed"], body["unresolved"]
+        else:
+            rows, blind = (producers.discover(files, adapter) if role == "static"
+                           else producers.observe(har, expected_origin))
+            facts = [{"rel": relation, "args": row} for row in rows]
+            closed = [{"rel": relation, "scope_args": scope, "predicate": witness}] if complete and not blind else []
+        evidence.validate_rows(role, facts, closed, blind)
+        if closed and (not complete or blind or closed != [
+            {"rel": relation, "scope_args": scope, "predicate": witness}
+        ]):
+            raise ValueError("producer asserted unauthorized completeness")
+        verify_inputs()
+        envelope = evidence.seal(
+            key, identity, binding, artifact_sha256=evidence.digest(har) if har is not None else None,
+            facts=facts, closed=closed, unresolved=blind,
+        )
+        write(destination, envelope)
+        return envelope, 0
+
+    admitted = []
+    for role, issuer in issuers.items():
+        envelope = evidence.verify((work / f"{role}.json").read_bytes(), key, [issuer], binding)
+        evidence.validate_rows(role, envelope["facts"], envelope["closed"], envelope["unresolved"])
+        admitted.append(worker_evidence(envelope))
+    targets = [surface(*row.split(" ", 1), template=True) for row in config.get("targets", [])]
+    exemptions = [
+        [surface(*row["surface"].split(" ", 1), template=True), row["cell"], row["reason"]]
+        for row in config.get("exemptions", [])
+    ]
+    if len({(tuple(target), cell) for target, cell, _ in exemptions}) != len(exemptions):
+        raise ValueError("duplicate exemption")
+    for _, cell, reason in exemptions:
+        if cell not in {"static_only", "runtime_only", "neither"} or not isinstance(reason, str) or not reason.strip():
+            raise ValueError("exemptions require a gap cell and reason")
+    with Worker() as worker:
+        verdict, findings, obsolete, blind = worker.request(
+            ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions]
+        )
+    verify_inputs()
+    result = {
+        "verdict": verdict,
+        "binding": binding,
+        "findings": [
+            {"surface": f"{method} {path}", "cell": cell, "static_support": static,
+             "runtime_support": runtime, "static_complete": sc, "runtime_complete": rc,
+             "exemption": exemption}
+            for (method, path), cell, static, runtime, sc, rc, exemption in findings
+            if args.command != "explain" or args.surface is None or args.surface == f"{method} {path}"
+        ],
+        "obsolete_exemptions": obsolete,
+        "unresolved": blind,
+    }
+    if args.command == "explain" and args.surface is not None and not result["findings"]:
+        raise ValueError("surface is outside the judgment universe")
+    return result, int(args.command == "gate" and verdict == "fail")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="capcov")
+    parser.add_argument("--version", action="version", version="capcov 0.1.0")
+    parser.add_argument("--config", type=Path, default=Path("capcov.toml"))
+    parser.add_argument("--work", type=Path, default=Path(".capcov"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("discover", "check", "gate"):
+        commands.add_parser(command)
+    observe = commands.add_parser("observe")
+    observe.add_argument("--har", type=Path)
+    observe.add_argument("--capture", nargs=argparse.REMAINDER)
+    commands.add_parser("explain").add_argument("surface", nargs="?")
+    args = parser.parse_args()
+    try:
+        result, status = run(args)
+        sys.stdout.buffer.write(evidence.canonical(result) + b"\n")
+        return status
+    except (OSError, ValueError, TypeError, KeyError, WorkerFailure, subprocess.SubprocessError) as exc:
+        sys.stderr.buffer.write(evidence.canonical({"operational_failure": str(exc)}) + b"\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,88 @@
+{
+  description = "CapCov v2 with a pinned Shen/JIT worker";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/34ab99075ac4f7e40cf037eef32cb1c360bb85e9";
+
+  outputs = { self, nixpkgs }:
+    let
+      platforms = {
+        aarch64-darwin = {
+          asset = "macos-arm64";
+          sha256 = "476de0b3c5b106f87d9d4e79c7c66f160b38cd3147ad13d6c86e3a71fa23bb0b";
+        };
+        x86_64-linux = {
+          asset = "linux-x86_64-static";
+          sha256 = "957aeba97d6678c4d2fc8c331a9bd34a467c2aef8e12d11a738c9887e255e643";
+        };
+      };
+      forSystems = nixpkgs.lib.genAttrs (builtins.attrNames platforms);
+    in {
+      packages = forSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          platform = platforms.${system};
+          goGrammar = pkgs.python313Packages.buildPythonPackage {
+            pname = "tree-sitter-go";
+            version = "0.25.0";
+            pyproject = true;
+            src = pkgs.fetchPypi {
+              pname = "tree_sitter_go";
+              version = "0.25.0";
+              sha256 = "a7466e9b8d94dda94cae8d91629f26edb2d26166fd454d4831c3bf6dfa2e8d68";
+            };
+            build-system = [ pkgs.python313Packages.setuptools ];
+            pythonImportsCheck = [ "tree_sitter_go" ];
+          };
+          python = pkgs.python313.withPackages (ps: [ ps.tree-sitter goGrammar ]);
+          shen-jit = pkgs.stdenvNoCC.mkDerivation {
+            pname = "shen-jit";
+            version = "0.13";
+            src = pkgs.fetchurl {
+              url = "https://github.com/tizoc/shen-jit/releases/download/v0.13/shen-jit-0.13-${platform.asset}.tar.gz";
+              inherit (platform) sha256;
+            };
+            dontBuild = true;
+            dontStrip = true;
+            dontFixup = true;
+            installPhase = ''
+              mkdir -p "$out/bin" "$out/share"
+              install -m755 shen-jit "$out/bin/shen-jit"
+              cp -r lib "$out/share/shen-jit"
+            '';
+          };
+          worker = pkgs.runCommand "capcov-worker" {
+            nativeBuildInputs = [ shen-jit ];
+            SHEN_JIT_PATH = "${shen-jit}/share/shen-jit";
+          } ''
+            mkdir -p "$out/bin"
+            shen-jit build ${./kernel}/worker.shenmod -o "$out/bin/capcov-worker"
+          '';
+          hostSource = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = ./capcov;
+          };
+          capcov = pkgs.writeShellApplication {
+            name = "capcov";
+            text = ''
+              export PYTHONPATH=${hostSource}
+              export CAPCOV_WORKER=${worker}/bin/capcov-worker
+              exec ${python}/bin/python -P -m capcov "$@"
+            '';
+          };
+        in { default = capcov; inherit python shen-jit worker; });
+      checks = forSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          packages = self.packages.${system};
+        in {
+          integration = pkgs.runCommand "capcov-integration" {
+            CAPCOV_WORKER = "${packages.worker}/bin/capcov-worker";
+          } ''
+            ${packages.default}/bin/capcov --version
+            cd ${self}
+            ${packages.python}/bin/python -m unittest discover -s tests -v
+            touch "$out"
+          '';
+        });
+    };
+}

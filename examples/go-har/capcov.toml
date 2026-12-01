@@ -1,0 +1,18 @@
+[capcov]
+source = "."
+
+[[adapters]]
+name = "treesitter-routes"
+language = "go"
+globs = ["*.go", "go.mod"]
+query = '''
+(call_expression
+  function: (identifier) @fn (#eq? @fn "route")
+  arguments: (argument_list (interpreted_string_literal) @path . (identifier) @handler))
+'''
+
+[observe]
+origin = "http://127.0.0.1:18431"
+complete = true
+recorded_sha256 = "18996ac2edad63e9855692ac9540862bfefb80b225c4c778931eb7b63b8ebef8"
+recorded_source_sha256 = "79a34a4861a9e769d7e569035a875505b9cd39b42d6cda535e0341e274cb759a"

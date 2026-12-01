@@ -1,0 +1,6 @@
+(shen.module
+  (version 1)
+  (name capcov-worker)
+  (requires json)
+  (main cc.main)
+  (sources tc- "worker.shen"))
