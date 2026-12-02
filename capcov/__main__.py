@@ -12,8 +12,8 @@ import sys
 import tempfile
 import tomllib
 
-from . import evidence, outcomes, plugin, producers, replay, scip
-from .http import origin, surface
+from . import contract, environment, evidence, outcomes, plugin, producers, replay, scip
+from .http import origin, shape, surface
 from .worker import Worker, WorkerFailure
 
 
@@ -72,9 +72,18 @@ def project(path):
                 raise ValueError("a discovery profile requires a candidate query")
     root = path.parent / config["capcov"]["source"]
     patterns = sorted({pattern for adapter in adapters for pattern in adapter["globs"]})
-    source_id, files = evidence.snapshot(root, patterns)
+    contract_spec = config.get("contract")
+    openapi = contract.config(contract_spec["openapi"]) if contract_spec is not None else None
+    if openapi is not None and config.get("exemptions"):
+        raise ValueError("migrate two-way exemptions to contract.exemptions")
+    recovery = list(environment.entries(config.get("environment", {})))
+    required_files = {entry[field] for entry in recovery for field in ("file", "config")}
+    if openapi is not None:
+        required_files.add(openapi[0])
+    source_id, files = evidence.snapshot(root, patterns, required_files)
     expected_origin = origin(config["observe"]["origin"])
-    return config, evidence.digest(config_bytes), adapters, root, patterns, source_id, files, expected_origin
+    return (config, evidence.digest(config_bytes), adapters, root, patterns, source_id, files,
+            expected_origin, openapi, recovery, sorted(required_files))
 
 
 def capture(args, config, source_id):
@@ -121,12 +130,13 @@ def run(args):
 
 
 def run_locked(args):
-    config, policy, adapters, root, patterns, source_id, files, expected_origin = project(args.config)
+    (config, policy, adapters, root, patterns, source_id, files, expected_origin,
+     openapi, recovery, required_files) = project(args.config)
     work = args.work
     ticket_path = work / "run.json"
 
     def verify_inputs():
-        evidence.verify_snapshot(root, patterns, source_id)
+        evidence.verify_snapshot(root, patterns, source_id, required_files)
         if evidence.digest(args.config.read_bytes()) != policy:
             raise ValueError("policy changed during the request")
 
@@ -140,6 +150,17 @@ def run_locked(args):
     }
     for role, spec in specs.items():
         issuers[role] = plugin.identity(role, spec)
+    contract_scope = [source_id, policy]
+    if openapi is not None:
+        issuers["contract"] = contract.ISSUER
+    declaration = None
+    if openapi is not None and args.command == "discover":
+        facts, gaps = contract.inventory(files, *openapi)
+        closed = [] if gaps else [{
+            "rel": contract.RELATION, "scope_args": contract_scope, "predicate": contract.PREDICATE,
+        }]
+        evidence.validate_rows("contract", facts, closed, gaps)
+        declaration = facts, closed, gaps
     key = local_key(work / "key", args.command == "discover")
     if args.command == "discover" and not ticket_path.exists():
         nonce = secrets.token_hex(32)
@@ -147,6 +168,8 @@ def run_locked(args):
             "source_sha256": source_id, "source_patterns": patterns, "verification": "exact",
             "policy_sha256": policy, "run_id": evidence.digest(bytes.fromhex(nonce)), "nonce": nonce,
         }
+        if required_files:
+            binding["source_files"] = required_files
         write(ticket_path, {"binding": binding, "authentication": mac(key, binding)})
     ticket = evidence.parse(ticket_path.read_bytes())
     binding = ticket["binding"]
@@ -189,11 +212,19 @@ def run_locked(args):
             key, identity, binding, artifact_sha256=evidence.digest(har) if har is not None else None,
             facts=facts, closed=closed, unresolved=blind,
         )
-        if destination.exists():
-            if destination.read_bytes() != evidence.canonical(envelope) + b"\n":
+        publications = [(destination, envelope)]
+        if declaration is not None:
+            declaration_facts, declaration_closed, gaps = declaration
+            publications.append((work / "contract.json", evidence.seal(
+                key, contract.ISSUER, binding, facts=declaration_facts,
+                closed=declaration_closed, unresolved=gaps,
+            )))
+        for path, publication in publications:
+            if path.exists() and path.read_bytes() != evidence.canonical(publication) + b"\n":
                 raise ValueError("evidence already published with different bytes, use a new run directory")
-        else:
-            write(destination, envelope)
+        for path, publication in publications:
+            if not path.exists():
+                write(path, publication)
         return envelope, 0
 
     outcome_spec = config.get("outcomes")
@@ -214,7 +245,7 @@ def run_locked(args):
     if "replay" in config:
         replay_cases = replay.cases(config["replay"])
         checks["replay"] = (
-            replay.judge, replay_cases, lambda: replay.collect(replay_cases, expected_origin),
+            replay.judge, replay_cases, lambda: replay.collect(replay_cases, expected_origin, args.config.resolve().parent),
         )
     if args.command in {"outcomes", "replay"}:
         name = args.command
@@ -264,22 +295,33 @@ def run_locked(args):
     for _, cell, reason in exemptions:
         if cell not in {"static_only", "runtime_only", "neither"} or not isinstance(reason, str) or not reason.strip():
             raise ValueError("exemptions require a gap cell and reason")
+    if openapi is None:
+        request = ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions]
+    else:
+        request = ["judge-parity", 100_000, [static_scope, runtime_scope, contract_scope],
+                   *admitted, targets, contract.exemptions(config["contract"])]
     with Worker() as worker:
-        verdict, findings, obsolete, blind = worker.request(
-            ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions]
-        )
-    verify_inputs()
-    result = {
-        "verdict": verdict,
-        "binding": binding,
-        "coverage_evidence": evidence_used,
-        "findings": [
+        verdict, findings, obsolete, blind = worker.request(request)
+    if openapi is not None:
+        findings = [contract.finding(row) for row in findings]
+    else:
+        findings = [
             {"surface": f"{method} {path}", "cell": cell, "static_support": static,
              "runtime_support": runtime, "static_complete": sc, "runtime_complete": rc,
              "exemption": exemption}
             for (method, path), cell, static, runtime, sc, rc, exemption in findings
-            if args.command != "explain" or args.surface is None or args.surface == f"{method} {path}"
-        ],
+        ]
+    if args.command == "explain" and args.surface is not None:
+        requested = args.surface
+        if openapi is not None:
+            method, path = shape(surface(*requested.split(" ", 1), template=True))
+            requested = f"{method} {path}"
+        findings = [finding for finding in findings if finding["surface"] == requested]
+    result = {
+        "verdict": verdict,
+        "binding": binding,
+        "coverage_evidence": evidence_used,
+        "findings": findings,
         "obsolete_exemptions": obsolete,
         "unresolved": blind,
     }
@@ -292,9 +334,26 @@ def run_locked(args):
         result["scip"] = {**scip_report, "unresolved": gaps}
         for finding in result["findings"]:
             method, path = finding["surface"].split(" ", 1)
-            finding["handler_resolution"] = handler_resolution.get((method, path), [])
+            if openapi is None:
+                finding["handler_resolution"] = handler_resolution.get((method, path), [])
+            else:
+                finding["handler_resolution"] = [
+                    row for spelling in sorted({tuple(row[0]) for row in finding["discovered"]["support"]})
+                    for row in handler_resolution.get(spelling, [])
+                ]
         if gaps:
             result["verdict"] = "fail"
+    if recovery:
+        report = environment.recover(recovery, files)
+        result["environment"] = report
+        if report["verdict"] != "pass":
+            result["verdict"] = "fail"
+        for finding in findings:
+            support = (finding["static_support"] if openapi is None else finding["discovered"]["support"])
+            handlers = {(handler, file) for _, handler, file, _ in support}
+            finding["environment"] = [
+                row for row in report["findings"] if (row["caller"], row["file"]) in handlers
+            ]
     for name, (judge, spec, _) in checks.items():
         receipt = None
         destination = work / f"{name}.json"
@@ -311,6 +370,7 @@ def run_locked(args):
             result["verdict"] = "fail"
     if args.command == "explain" and args.surface is not None and not result["findings"]:
         raise ValueError("surface is outside the judgment universe")
+    verify_inputs()
     return result, int(args.command == "gate" and result["verdict"] == "fail")
 
 

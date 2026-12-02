@@ -17,6 +17,8 @@
          _ (maxinferences Limit)
          Result (cc.judge Scope Static Runtime Targets Exemptions Limit)
       Result)
+  ["judge-parity" Budget Scope Static Runtime Contract Targets Exemptions] ->
+    (cc.judge-parity Budget Scope Static Runtime Contract Targets Exemptions)
   _ -> (simple-error "unknown worker request"))
 
 (define cc.serve
@@ -132,6 +134,8 @@
 (define cc.authorized-row
   "static" ["static_surface" [[M P] H F L]] ->
     (and (string? M) (string? P) (string? H) (string? F) (> (json.integer L) 0))
+  "contract" ["declared_surface" [[M P] F Pointer]] ->
+    (and (string? M) (string? P) (string? F) (string? Pointer))
   "observe" ["runtime_surface" [[M P] Status]] ->
     (and (string? M) (string? P) (>= (json.integer Status) 200) (< (json.integer Status) 400))
   _ _ -> false)
@@ -139,6 +143,7 @@
 (define cc.scope-witness
   "static" [Source Policy] -> ["static_surface" [Source Policy] "route-profile-inventory/v1"]
   "static" Scope -> ["static_surface" Scope "go-query-inventory/v1"]
+  "contract" [Source Policy] -> ["declared_surface" [Source Policy] "openapi-path-inventory/v1"]
   "observe" Scope -> ["runtime_surface" Scope "har-capture-inventory/v1"])
 
 (define cc.closure
@@ -193,3 +198,81 @@
   _ [] -> []
   F [X | Xs] -> [X | (cc.filter F Xs)] where (F X)
   F [_ | Xs] -> (cc.filter F Xs))
+
+(define cc.shape-parts
+  [] -> ""
+  [Part] -> (if (cc.parameter? Part) "{param}" Part)
+  [Part | Rest] -> (@s (if (cc.parameter? Part) "{param}" Part) "/" (cc.shape-parts Rest)))
+
+(define cc.shape
+  [M P] -> [M (cc.shape-parts (cc.parts P "" []))])
+
+(define cc.canonical-row
+  [Surface | Rest] -> [(cc.shape Surface) [Surface | Rest]])
+
+(define cc.rows-for
+  T Rows -> (map (/. Entry (head (tail Entry))) (cc.filter (/. Entry (= T (head Entry))) Rows)))
+
+(define cc.status
+  true -> "present"
+  false -> "absent"
+  unknown -> "unknown")
+
+(define cc.parity-exemption
+  _ _ [] -> null
+  Surface Status [[E Status Reason] | _] -> Reason where (= Surface (cc.shape E))
+  Surface Status [_ | Rest] -> (cc.parity-exemption Surface Status Rest))
+
+(define cc.parity-finding
+  T [D S R] [DC SC RC] Exemptions ->
+    (let DS (cc.rows-for T D)
+         SS (cc.rows-for T S)
+         RS (cc.rows-for T R)
+         Status (map (/. Truth (cc.status Truth)) [(cc.truth DS DC) (cc.truth SS SC) (cc.truth RS RC)])
+      [T Status [DS SS RS] [DC SC RC] (cc.parity-exemption T Status Exemptions)]))
+
+(define cc.parity-blocked
+  [_ ["present" "present" "present"] | _] -> false
+  [_ _ _ _ null] -> true
+  _ -> false)
+
+(define cc.parity-used
+  [E Status _] Findings ->
+    (and (not (= Status ["present" "present" "present"]))
+         (cc.some (/. F (and (= (cc.shape E) (head F)) (= Status (head (tail F))))) Findings)))
+
+(define cc.parity
+  [D DC DB] [S SC SB] [R RC RB] Targets Exemptions ->
+    (let Declared (map (/. Row (cc.canonical-row Row)) D)
+         Static (map (/. Row (cc.canonical-row Row)) S)
+         DD (map (/. Row (head Row)) Declared)
+         SS (map (/. Row (head Row)) Static)
+         Candidates (cc.unique (append DD SS))
+         Attributed (map (/. Row (cc.attribute Row Candidates)) R)
+         Ambiguous (map (/. Entry (cc.ambiguity Entry))
+                        (cc.filter (/. Entry (= (head Entry) null)) Attributed))
+         Collisions (map (/. T ["colliding-static-surfaces" T]) (cc.duplicate SS))
+         DeclaredClosed (and DC (empty? (cc.duplicate DD)))
+         StaticClosed (and SC (empty? Collisions))
+         RuntimeClosed (and RC (empty? Ambiguous))
+         RR (map (/. Entry (head Entry))
+                 (cc.filter (/. Entry (not (= (head Entry) null))) Attributed))
+         Universe (cc.unique (append (map (/. T (cc.shape T)) Targets) (append Candidates RR)))
+         Findings (map (/. T (cc.parity-finding T [Declared Static Attributed]
+                             [DeclaredClosed StaticClosed RuntimeClosed] Exemptions)) Universe)
+         Obsolete (cc.filter (/. E (not (cc.parity-used E Findings))) Exemptions)
+         Blind (append DB (append SB (append RB (append Collisions Ambiguous))))
+         Verdict (if (or (cc.some (/. F (cc.parity-blocked F)) Findings)
+                         (not (empty? Obsolete)) (not (empty? Blind))
+                         (not DeclaredClosed) (not StaticClosed) (not RuntimeClosed)) "fail" "pass")
+      ["ok" [Verdict Findings Obsolete Blind]]))
+
+(define cc.judge-parity
+  Budget [StaticScope RuntimeScope ContractScope] Static Runtime Contract Targets Exemptions ->
+    (let Limit (+ (inferences) (json.integer Budget))
+         _ (maxinferences Limit)
+         Result (cc.parity (cc.admit "contract" ContractScope Contract)
+                           (cc.admit "static" StaticScope Static)
+                           (cc.admit "observe" RuntimeScope Runtime)
+                           Targets Exemptions)
+      (if (> (inferences) Limit) (simple-error "worker inference budget exhausted") Result)))

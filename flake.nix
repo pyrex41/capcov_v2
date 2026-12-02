@@ -3,7 +3,9 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/34ab99075ac4f7e40cf037eef32cb1c360bb85e9";
 
-  outputs = { self, nixpkgs }:
+  inputs.capcov-v1.url = "github:millstonehq/capcov/1130bc00439e99959aff562e12725e8fb438e8ac";
+
+  outputs = { self, nixpkgs, capcov-v1 }:
     let
       platforms = {
         aarch64-darwin = {
@@ -70,6 +72,14 @@
             '';
           };
         in { default = capcov; inherit python shen-jit worker; });
+      apps = forSystems (system: {
+        default = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/capcov";
+          meta.description = "Run the CapCov v2 command";
+        };
+        capcov-v1 = capcov-v1.apps.${system}.default;
+      });
       checks = forSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};

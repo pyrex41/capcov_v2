@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -6,6 +7,7 @@ import re
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -55,6 +57,338 @@ class Pipeline(unittest.TestCase):
     def request(method, path):
         return {"request": {"method": method, "url": "http://127.0.0.1:18431" + path},
                 "response": {"status": 200}}
+
+    def add_policy(self, text):
+        with self.config.open("a") as config:
+            config.write(text)
+
+    def bind_sources(self, *files, patterns=("*.go", "go.mod")):
+        snapshot, _ = evidence.snapshot(self.example, patterns, files)
+        self.config.write_text(re.sub(
+            r'recorded_source_sha256 = "[^"]+"', f'recorded_source_sha256 = "{snapshot}"',
+            self.config.read_text(),
+        ))
+
+    def openapi(self, paths):
+        name = "api.json"
+        (self.example / name).write_bytes(evidence.canonical({"openapi": "3.1.0", "paths": paths}))
+        self.add_policy('\n[contract.openapi]\ndocument = "api.json"\nprefix = "/notes"\n')
+        self.bind_sources(name)
+        return self.example / name
+
+    def test_openapi_parity_and_explain_both_spellings(self):
+        document = self.openapi({
+            "/": {"get": {}, "post": {}},
+            "/{note_id}/archive": {"post": {"responses": {"200": {"$ref": "#/components/responses/OK"}}}},
+        })
+        go = self.example / "main.go"
+        go.write_text(go.read_text().replace('"/notes"', '"/notes/"').replace(' /notes"', ' /notes/"'))
+        self.bind_sources(document.name)
+        self.rewrite_har([self.request("GET", "/notes/"), self.request("POST", "/notes/"),
+                          self.request("POST", "/notes/12/archive")])
+        self.prepare()
+        report = self.cli("gate")
+        witness, = report["coverage_evidence"]["contract"]["completeness_witnesses"]
+        self.assertEqual(witness["scope_args"], [
+            report["binding"]["source_sha256"], report["binding"]["policy_sha256"],
+        ])
+        left = self.cli("explain", "POST /notes/{note_id}/archive")
+        right = self.cli("explain", "POST /notes/{id}/archive")
+        self.assertEqual(left, right)
+        row, = left["findings"]
+        self.assertEqual(row["surface"], "POST /notes/{param}/archive")
+        self.assertEqual(row["declared"]["support"][0], [
+            ["POST", "/notes/{note_id}/archive"], "api.json", "/paths/~1{note_id}~1archive/post",
+        ])
+        self.assertEqual(row["discovered"]["support"][0][0][1], "/notes/{id}/archive")
+        document.write_bytes(document.read_bytes() + b"\n")
+        self.assertIn("snapshot", self.cli("gate", status=2)["operational_failure"])
+
+    def test_openapi_missing_dimensions_and_exact_exemptions(self):
+        self.config.write_text('targets = ["GET /notes/future"]\n' + self.config.read_text())
+        self.openapi({"/{note}/show": {"get": {}}, "/{id}/archive": {"post": {}}})
+        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
+                          self.request("GET", "/notes/42/show")])
+        self.prepare()
+        findings = {row["surface"]: row for row in self.cli("gate", status=1)["findings"]}
+        expected = {
+            "GET /notes": ["absent", "present", "present"],
+            "POST /notes": ["absent", "present", "present"],
+            "GET /notes/{param}/show": ["present", "absent", "present"],
+            "POST /notes/{param}/archive": ["present", "present", "absent"],
+            "GET /notes/future": ["absent"] * 3,
+        }
+        for name, statuses in expected.items():
+            self.assertEqual([findings[name][field]["status"]
+                              for field in ("declared", "discovered", "exercised")], statuses)
+            self.add_policy(f'''
+[[contract.exemptions]]
+surface = {json.dumps(name)}
+declared = {json.dumps(statuses[0])}
+discovered = {json.dumps(statuses[1])}
+exercised = {json.dumps(statuses[2])}
+reason = "Fixture parity gap"
+''')
+        other = self.work.with_name("exempt")
+        self.prepare(work=other)
+        self.cli("gate", work=other)
+        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
+                          self.request("GET", "/notes/42/show"), self.request("POST", "/notes/42/archive")])
+        other = self.work.with_name("obsolete")
+        self.prepare(work=other)
+        report = self.cli("gate", work=other, status=1)
+        self.assertEqual(report["obsolete_exemptions"][0][0], ["POST", "/notes/{param}/archive"])
+
+    def test_openapi_literal_priority_and_ambiguity(self):
+        self.openapi({
+            "/{id}/active": {"get": {}}, "/latest/{state}": {"get": {}}, "/latest/active": {"get": {}},
+        })
+        self.rewrite_har([self.request("GET", "/notes/latest/active")])
+        self.prepare()
+        report = self.cli("gate", status=1)
+        self.assertEqual(report["unresolved"], [])
+        literal, = self.cli("explain", "GET /notes/latest/active")["findings"]
+        self.assertEqual(literal["exercised"]["status"], "present")
+        document = self.example / "api.json"
+        spec = evidence.parse(document.read_bytes())
+        del spec["paths"]["/latest/active"]
+        document.write_bytes(evidence.canonical(spec))
+        self.bind_sources(document.name)
+        other = self.work.with_name("ambiguous")
+        self.prepare(work=other)
+        report = self.cli("gate", work=other, status=1)
+        self.assertIn(["ambiguous-route-match", ["GET", "/notes/latest/active"]], report["unresolved"])
+        template, = self.cli("explain", "GET /notes/{id}/active", work=other)["findings"]
+        self.assertEqual(template["exercised"]["status"], "unknown")
+
+    def test_openapi_refs_syntax_empty_and_duplicate_shapes(self):
+        document = self.openapi({
+            "/{id}/archive": {"post": {}},
+            "/reference": {"$ref": "#/components/pathItems/ref"},
+            "/partial-{id}": {"get": {}},
+        })
+        self.prepare()
+        report = self.cli("gate", status=1)
+        self.assertEqual({row[0] for row in report["unresolved"]}, {
+            "unresolved-path-item-reference", "unsupported-openapi-route",
+        })
+        row, = self.cli("explain", "GET /notes")["findings"]
+        self.assertEqual(row["declared"]["status"], "unknown")
+
+        for name, paths, diagnostic in [
+            ("empty", {}, "empty-openapi-inventory"),
+            ("duplicate", {"/{id}": {"get": {}}, "/{alias}": {"get": {}}}, "duplicate OpenAPI"),
+            ("malformed", {"/broken": {"get": []}}, "invalid OpenAPI operation"),
+        ]:
+            with self.subTest(name=name):
+                document.write_bytes(evidence.canonical({"openapi": "3.0.3", "paths": paths}))
+                self.bind_sources(document.name)
+                other = self.work.with_name(name)
+                if name == "empty":
+                    self.prepare(work=other)
+                    self.assertIn(diagnostic, [row[0] for row in self.cli("gate", work=other, status=1)["unresolved"]])
+                else:
+                    self.assertIn(diagnostic, self.cli("discover", work=other, status=2)["operational_failure"])
+
+    def test_openapi_requires_migration_of_two_way_exemptions(self):
+        self.add_policy('''
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Old exemption"
+''')
+        self.openapi({"/": {"get": {}}})
+        self.assertIn("migrate two-way exemptions", self.cli("discover", status=2)["operational_failure"])
+
+    def test_sqlite_archive_replay(self):
+        database = self.example / "notes.sqlite3"
+        db_uri = database.as_uri()
+
+        class Archive(BaseHTTPRequestHandler):
+            update = True
+            requests = 0
+
+            def do_POST(self):
+                Archive.requests += 1
+                if self.update:
+                    with closing(sqlite3.connect(db_uri, uri=True)) as db, db:
+                        db.execute("UPDATE notes SET archived = 1 WHERE id = 1")
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Archive)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = str(server.server_port)
+        original = self.har.read_bytes()
+        updated = original.replace(b"18431", port.encode())
+        self.har.write_bytes(updated)
+        self.config.write_text(self.config.read_text().replace("18431", port).replace(
+            evidence.digest(original), evidence.digest(updated),
+        ))
+        self.add_policy('''
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Archive is independently exercised by replay."
+
+[replay.cases.archive]
+method = "POST"
+path = "/notes/1/archive"
+status = 200
+
+[[replay.cases.archive.sqlite]]
+database = "notes.sqlite3"
+table = "notes"
+key = { id = 1 }
+column = "archived"
+before = { value = 0 }
+after = { value = 1 }
+
+[[replay.cases.archive.sqlite]]
+database = "notes.sqlite3"
+table = "notes"
+key = { id = 99 }
+column = "archived"
+before = { absent = true }
+after = { absent = true }
+
+[[replay.cases.archive.sqlite]]
+database = "notes.sqlite3"
+table = "notes"
+key = { id = 1 }
+column = "annotation"
+before = { null = true }
+after = { null = true }
+''')
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE notes (id INTEGER, archived INTEGER, annotation TEXT, private TEXT)")
+            db.execute("INSERT INTO notes VALUES (1, 0, NULL, 'unselected fixture data')")
+        self.prepare()
+        self.assertEqual(self.cli("replay")["verdict"], "pass")
+        self.cli("gate")
+        self.assertNotIn(b"unselected fixture data", (self.work / "replay.json").read_bytes())
+
+        Archive.update = False
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE notes SET archived = 0")
+        other = self.work.with_name("regressed")
+        self.prepare(work=other)
+        self.cli("replay", work=other, status=1)
+        row, = self.cli("gate", work=other, status=1)["replay"]["findings"]
+        self.assertTrue(row["checks"][0]["match"])
+        self.assertFalse(row["checks"][2]["match"])
+        self.assertEqual(row["checks"][2]["observed"], {"value": 0})
+
+        for scenario, sql, observed in [
+            ("withheld", "UPDATE notes SET archived = 1", {"value": 1}),
+            ("duplicate", "INSERT INTO notes SELECT * FROM notes", {"unresolved": "SQLite lookup matched multiple rows"}),
+        ]:
+            with self.subTest(scenario=scenario):
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute(sql)
+                other = self.work.with_name(scenario)
+                self.prepare(work=other)
+                row, = self.cli("replay", work=other, status=1)["findings"]
+                self.assertIn("withheld", row["reason"])
+                self.assertEqual(row["checks"][0]["observed"], observed)
+                self.assertTrue(all(check["phase"] == "before" for check in row["checks"]))
+        self.assertEqual(Archive.requests, 2)
+
+    def test_environment_recovery(self):
+        source = self.example / "routes.py"
+        settings = self.example / "settings.json"
+        program = '''def fast(): pass
+def slow(): pass
+REGISTRY = {"fast": fast, "slow": slow}
+
+def handle():
+    return REGISTRY[settings["mode"]]()
+
+def worker():
+    return REGISTRY[settings["mode"]]()
+
+register(get, "/env", handle)
+'''
+        source.write_text(program)
+        self.add_policy("""
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Unexercised archive"
+
+[[adapters]]
+name = "treesitter-routes"
+language = "python"
+globs = ["*.py"]
+suffixes = [".py"]
+query = '''
+(call
+  function: (identifier) @register
+  arguments: (argument_list (identifier) @method . (string) @path . (identifier) @handler)
+  (#eq? @register "register")) @route
+'''
+candidate_query = '''
+(call function: (identifier) @register (#eq? @register "register")) @route
+'''
+
+[[environment.python]]
+file = "routes.py"
+config = "settings.json"
+variable = "settings"
+caller = "handle"
+
+[[environment.python]]
+file = "routes.py"
+config = "settings.json"
+variable = "settings"
+caller = "worker"
+""")
+        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
+                          self.request("GET", "/env")])
+        for scenario, data, text, reason in [
+            ("fast", {"mode": "fast"}, program, None),
+            ("slow", {"mode": "slow"}, program, None),
+            ("unknown", {"mode": "other"}, program, "no registry target"),
+            ("missing", {}, program, "config key is missing"),
+            ("unsupported", {"mode": "fast"}, program.replace('settings["mode"]', 'settings.get("mode")'),
+             "unsupported registry selector"),
+            ("mutated", {"mode": "fast"}, program + 'REGISTRY.update({"fast": slow})\n', "mutation or escape"),
+            ("shadowed", {"mode": "fast"}, program.replace("def handle():", "def handle(REGISTRY):"), "shadowed"),
+            ("reassigned", {"mode": "fast"}, program + "REGISTRY = {}\n", "reassigned"),
+        ]:
+            with self.subTest(scenario=scenario):
+                source.write_text(text)
+                settings.write_bytes(evidence.canonical(data))
+                self.bind_sources(settings.name, patterns=("*.go", "go.mod", "*.py"))
+                other = self.work.with_name(scenario)
+                self.prepare(work=other)
+                report = self.cli("gate", work=other, status=int(reason is not None))
+                self.assertEqual(self.cli("check", work=other), report)
+                explanation = self.cli("explain", "GET /env", work=other)
+                handler, = explanation["findings"][0]["environment"]
+                call, = handler["calls"]
+                self.assertEqual(handler["caller"], "handle")
+                self.assertEqual({target["target"] for target in call["candidates"]}, {"fast", "slow"})
+                worker = report["environment"]["findings"][1]
+                self.assertEqual(worker["caller"], "worker")
+                if reason is None:
+                    self.assertEqual(call["target"]["name"], scenario)
+                    self.assertEqual(call["selected_value"], scenario)
+                    self.assertEqual(worker["calls"][0]["target"]["name"], scenario)
+                else:
+                    self.assertIn(reason, call["unresolved"])
+                for path in (settings, source):
+                    previous = path.read_bytes()
+                    path.write_bytes(previous + b"\n")
+                    self.assertIn("snapshot", self.cli("check", work=other, status=2)["operational_failure"])
+                    path.write_bytes(previous)
 
     def test_reference_example(self):
         self.prepare()
@@ -454,3 +788,18 @@ class Supervision(unittest.TestCase):
             for reason, invalid_static in against_policy:
                 with self.subTest(reason=reason), self.assertRaisesRegex(WorkerFailure, reason):
                     worker.request(["judge", 1000, context, invalid_static, no_runtime, [], []])
+
+    def test_worker_rejects_wrong_contract_authority_and_scope(self):
+        static = ["static", [], [], []]
+        runtime = ["observe", [], [], []]
+        scope = [["source"], ["run"], ["source", "policy"]]
+        declaration = ["declared_surface", [["GET", "/x"], "api.json", "/paths/~1x/get"]]
+        wrong_witness = ["declared_surface", ["source", "other-policy"], "openapi-path-inventory/v1"]
+        with Worker() as worker:
+            for role, expected in [
+                (["static", [declaration], [], []], "producer role"),
+                (["contract", [declaration], [wrong_witness], []], "completeness"),
+                (["contract", [["runtime_surface", [["GET", "/x"], 200]]], [], []], "evidence rows"),
+            ]:
+                with self.subTest(expected=expected), self.assertRaisesRegex(WorkerFailure, expected):
+                    worker.request(["judge-parity", 1000, scope, static, runtime, role, [], []])

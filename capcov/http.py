@@ -27,3 +27,8 @@ def origin(url):
     if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
         raise ValueError("invalid HTTP origin")
     return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def shape(identity):
+    method, path = identity
+    return [method, "/".join("{param}" if PARAMETER.fullmatch(part) else part for part in path.split("/"))]

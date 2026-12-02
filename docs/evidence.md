@@ -6,16 +6,16 @@
 | --- | --- |
 | `format` | Literal `capcov-evidence/v1`. |
 | `producer` | Object with `class`, `name`, `version`, and lowercase hex `binary_sha256`. Built-in digests identify their producer module. Executable plugin digests identify the bytes invoked by the host. |
-| `binding` | Object with `source_sha256`, sorted unique `source_patterns`, `verification` set to `exact`, `policy_sha256`, `run_id`, and `nonce`. |
-| `artifact_sha256` | SHA-256 of the HAR bytes for runtime evidence, or null for static evidence. |
+| `binding` | Object with `source_sha256`, sorted unique `source_patterns`, `verification` set to `exact`, `policy_sha256`, `run_id`, and `nonce`. When configured, `source_files` lists explicitly included source-relative files in sorted order. |
+| `artifact_sha256` | SHA-256 of the HAR bytes for runtime evidence, or null for static and contract evidence. |
 | `facts` | Array of objects containing `rel` and `args`. |
 | `closed` | Array of objects containing `rel`, `scope_args`, and `predicate`. |
-| `unresolved` | Array of `[kind, file, line]` triples. File and line are both null when unavailable. Lines are one-based. |
+| `unresolved` | Array of `[kind, file, line]` triples. File and line are both null when unavailable. Lines are one-based. Contract gaps use a JSON Pointer in the third position. |
 | `authentication` | Lowercase hex HMAC-SHA-256, computed over the canonical body with this field omitted. |
 
 Canonical encoding uses sorted object keys, compact separators, UTF-8 characters without ASCII escaping, and one terminating LF for stored documents. The MAC excludes the LF. Duplicate keys and non-finite values are invalid. Arrays of facts, closure witnesses, and unresolved findings are sorted by their canonical byte strings and deduplicated. For an unchanged authenticated run and inputs, rerunning the same producer yields the same envelope bytes.
 
-The source digest is SHA-256 of the canonical sorted array of `[relative POSIX path, SHA-256(file bytes)]` pairs. The policy digest is SHA-256 of the exact TOML bytes. `discover` creates a 32-byte random nonce and derives the run ID by hashing the raw nonce bytes. Discovery and observation share the resulting binding. The host authenticates both envelopes against the run ticket before forwarding any facts to the worker.
+The source digest is SHA-256 of the canonical sorted array of `[relative POSIX path, SHA-256(file bytes)]` pairs. The policy digest is SHA-256 of the exact TOML bytes. `discover` creates a 32-byte random nonce and derives the run ID by hashing the raw nonce bytes. Discovery and observation share the resulting binding. The host authenticates each envelope against the run ticket before forwarding any facts to the worker.
 
 ## Authority and scope
 
@@ -25,6 +25,7 @@ The host issues evidence using a private per-work-directory HMAC key. Keep the w
 | --- | --- | --- |
 | `static` | `static_surface` with `[[method, template], handler, file, line]` | `go-query-inventory/v1`, scoped to `[source_sha256]` for the legacy Go adapter. Configured profile inventories use `route-profile-inventory/v1`, scoped to `[source_sha256, policy_sha256]`. |
 | `observe` | `runtime_surface` with `[[method, path], status]` | `har-capture-inventory/v1`, scoped to `[run_id, scheme, host, port]`. |
+| `contract` | `declared_surface` with `[[method, template], document, pointer]` | `openapi-path-inventory/v1`, scoped to `[source_sha256, policy_sha256]`. |
 
 The kernel verifies the relation, argument types, predicate, and exact scope for the authenticated role. A blind spot prevents the affected producer from issuing a closure witness. A positive fact establishes presence. Absent facts establish absence only under a matching witness. If either side is unknown, the corresponding cell is `unresolved`. When both sides are known, the kernel applies these rules.
 
@@ -64,3 +65,58 @@ digest, and observed case statuses. Replay receipts retain HTTP status, selected
 JSON values and the body digest when applicable, or a reason observation failed.
 The gate checks the receipt against the same policy and run. An absent or
 inconclusive required check blocks a pass.
+
+### OpenAPI parity evidence
+
+Discovery publishes `contract.json` alongside `static.json`. For example, an
+OpenAPI operation under `/notes/{note_id}` produces this fact.
+
+```json
+{"rel":"declared_surface","args":[["GET","/notes/{note_id}"],"api.json","/paths/~1notes~1{note_id}/get"]}
+```
+
+The worker receives
+`["judge-parity", budget, [static_scope, runtime_scope, contract_scope], static, runtime, contract, targets, exemptions]`.
+A parity finding contains the canonical surface, three statuses, three arrays
+of supporting rows, three completeness flags, and the exemption reason or
+`null`. The order is declared, discovered, exercised. An exemption contains
+the canonical surface, the exact status triple, and a reason.
+Configured targets enter the judgment universe. HAR attribution considers
+both inventories, favors exact literal matches, and reports
+`["ambiguous-route-match",["GET","/notes/latest"]]` when multiple shapes match.
+A positive fact establishes presence even with an incomplete inventory.
+When support is empty, only a scoped completeness witness establishes
+absence. Missing completeness and unresolved and obsolete findings block
+the gate.
+
+### SQLite replay evidence
+
+Each SQLite receipt item contains the configured database, table, key,
+and selected column under `lookup`, along with tagged before and after
+observations. A withheld request records the before observations and reason.
+The report adds the policy expectations and comparison results. For example,
+a request can return the expected status and still have a failing comparison.
+
+```json
+{"field":"sqlite","phase":"after","lookup":{"database":"fixtures/notes.sqlite3","table":"notes","key":{"id":1},"column":"archived"},"expected":{"value":1},"observed":{"value":0},"match":false}
+```
+
+The receipt establishes a transition around the request under the fixture's
+isolation assumptions. Unreadable state is represented by an `unresolved`
+value such as `{"unresolved":"SQLite lookup matched multiple rows"}`.
+
+### Python recovery evidence
+
+The report's `environment.findings` includes the two input digests, caller
+provenance, and call findings. For example, a mutation may produce this call
+finding.
+
+```json
+{"source":{"file":"routes.py","line":8,"column":12},"registry":"ARCHIVERS","config_key":"backend","selected_value":"sqlite","candidates":[{"key":"sqlite","target":"archive_sqlite","source":{"file":"routes.py","line":1,"column":1}}],"unresolved":"registry has a visible mutation or escape"}
+```
+
+A resolved call includes a `target` with its name and source location.
+CapCov derives these findings from the exact Python and JSON snapshot bytes
+during judgment and verifies the snapshot before returning the report.
+The edge is conditional on the declared configuration and source pattern
+and carries no route completeness witness.

@@ -41,7 +41,16 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def snapshot(root, patterns):
+def source_file(name):
+    if not isinstance(name, str) or any(c in name for c in "\r\n\0"):
+        raise ValueError("expected a relative source file")
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise ValueError("source file must stay inside the source root")
+    return path.as_posix()
+
+
+def snapshot(root, patterns, required_files=()):
     """Retain the exact bytes that producers consume."""
     root = Path(root).resolve(strict=True)
     files = {}
@@ -53,14 +62,20 @@ def snapshot(root, patterns):
                 raise ValueError("source pattern matched a symlink or escaped the root")
             if path.is_file():
                 files[path.relative_to(root).as_posix()] = path.read_bytes()
+    for name in required_files:
+        path = root / name
+        if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
+            raise ValueError(f"required source file is missing or escapes the root: {name}")
+        if name not in files:
+            files[name] = path.read_bytes()
     if not files:
         raise ValueError("source patterns matched no files")
     manifest = [[name, digest(files[name])] for name in sorted(files)]
     return digest(canonical(manifest)), files
 
 
-def verify_snapshot(root, patterns, expected):
-    if snapshot(root, patterns)[0] != expected:
+def verify_snapshot(root, patterns, expected, required_files=()):
+    if snapshot(root, patterns, required_files)[0] != expected:
         raise ValueError("source snapshot mismatch")
 
 
@@ -131,13 +146,18 @@ def validate_rows(role, facts, closed, unresolved):
 
     if not all(isinstance(rows, list) for rows in (facts, closed, unresolved)):
         raise ValueError("evidence collections must be arrays")
-    relation = {"static": "static_surface", "observe": "runtime_surface"}[role]
+    relation = {"static": "static_surface", "observe": "runtime_surface", "contract": "declared_surface"}[role]
     for row in facts:
         if not isinstance(row, dict) or set(row) != {"rel", "args"} or row["rel"] != relation:
             raise ValueError("unauthorized fact relation")
         match role, row["args"]:
             case "static", [[method, path], str(handler), filename, line] if (
                 handler.isidentifier() and relative_file(filename) and location(line)
+            ):
+                surface(method, path, template=True)
+            case "contract", [[method, path], filename, str(pointer)] if (
+                relative_file(filename) and pointer.startswith("/paths/")
+                and not re.search(r"~(?![01])", pointer)
             ):
                 surface(method, path, template=True)
             case "observe", [[method, path], status] if type(status) is int and 200 <= status < 400:
@@ -148,6 +168,15 @@ def validate_rows(role, facts, closed, unresolved):
         if not isinstance(row, dict) or set(row) != {"rel", "scope_args", "predicate"}:
             raise ValueError("invalid completeness fields")
     for row in unresolved:
+        if role == "contract":
+            match row:
+                case [str(kind), filename, str(pointer)] if (
+                    kind in {"unresolved-path-item-reference", "unsupported-openapi-route", "empty-openapi-inventory"}
+                    and relative_file(filename) and pointer.startswith("/paths")
+                ):
+                    continue
+                case _:
+                    raise ValueError("invalid OpenAPI gap")
         match row:
             case [str(kind), filename, line] if (
                 re.fullmatch(r"[a-z][a-z0-9-]*", kind)

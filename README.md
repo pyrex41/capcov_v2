@@ -124,3 +124,135 @@ before each run so the selected cases receive the intended starting state.
 
 `gate` requires replay evidence when cases are configured. `explain` shows
 expected and observed values, absent fields, and failed observations.
+
+### Verify SQLite effects during replay
+
+Add one or more SQLite assertions to a replay case. Database paths are relative
+to the config. Use SQL identifiers for the table, selected column, and key
+columns. Key values are bound parameters.
+
+```toml
+[replay.cases.archive]
+method = "POST"
+path = "/notes/1/archive"
+status = 200
+
+[[replay.cases.archive.sqlite]]
+database = "fixtures/notes.sqlite3"
+table = "notes"
+key = { id = 1 }
+column = "archived"
+before = { value = 0 }
+after = { value = 1 }
+```
+
+Use `{ value = ... }` for a text, integer, or real value. Booleans compare as
+SQLite integers. Use `{ null = true }` for SQL NULL in an existing row and
+`{ absent = true }` for a missing row. Multiple matching rows are unresolved.
+CapCov opens the existing database read-only. All before comparisons must
+match before CapCov sends the request. It reads the after state immediately
+after the response. The fixture must establish starting state and isolate the
+database from concurrent writers.
+
+A regression that returns HTTP 200 with no archive update shows an HTTP
+status match and an after comparison with
+`"expected":{"value":1},"observed":{"value":0},"match":false`.
+A failed before check reports `request withheld because a SQLite precondition failed`.
+
+### Require OpenAPI parity
+
+Point the policy at an OpenAPI 3.0 or 3.1 JSON document relative to the source
+root. The optional prefix is empty by default. For a mount such as `/api`,
+use a prefix without a trailing slash.
+
+```toml
+[contract.openapi]
+document = "api/openapi.json"
+prefix = "/api"
+
+[[contract.exemptions]]
+surface = "POST /api/notes/{param}/archive"
+declared = "present"
+discovered = "present"
+exercised = "absent"
+reason = "The archive route is exercised in a separate test suite."
+```
+
+Run the usual `discover`, `observe`, and `gate` commands. Migrate any existing
+top-level exemptions to `contract.exemptions` when enabling this feature.
+The gate compares operations under `paths`, source routes, and HAR traffic.
+Server selection, callbacks, webhooks, and schema validation are outside
+this inventory. Path Item references and unsupported paths produce gaps.
+The document bytes are part of the source snapshot. Update
+`observe.recorded_source_sha256` when binding a recorded HAR to the expanded
+snapshot.
+
+A finding labels each dimension `present`, `absent`, or `unknown` and includes
+support and completeness. For example, a declaration gap may appear as
+`"declared":{"status":"absent","support":[],"complete":true}`.
+An unresolved Path Item reference appears as
+`["unresolved-path-item-reference","api/openapi.json","/paths/~1notes"]`.
+Parameter names normalize to `{param}` for matching and exemption lookup.
+`explain` accepts the original spelling from the contract or source.
+Exemptions must match the exact determinate status triple. Missing
+completeness, ambiguous traffic attribution, and obsolete exemptions fail
+the gate.
+
+### Recover Python registry dispatch
+
+Each entry names a module-level caller, its source file, a JSON configuration
+file, and the config variable used by the caller. Both paths are relative to
+the source root and their bytes enter the run snapshot.
+
+```toml
+[[environment.python]]
+file = "routes.py"
+config = "settings.json"
+variable = "settings"
+caller = "archive_note"
+```
+
+For example, `routes.py` can contain the following functions and registry.
+
+```python
+def archive_sqlite():
+    ...
+
+def archive_memory():
+    ...
+
+ARCHIVERS = {"sqlite": archive_sqlite, "memory": archive_memory}
+
+def archive_note():
+    return ARCHIVERS[settings["backend"]]()
+```
+
+With `{"backend":"sqlite"}` in the declared JSON file, `check`, `gate`, and
+`explain` report the call location, config key and selected value, candidate
+locations, and the recovered `archive_sqlite` target. With an unregistered
+backend the call reports `selected config value has no registry target`.
+Each configured entry requires one uniquely resolved dispatch. Route findings
+include matching entries for handlers with the same name and source file.
+Entries for workers also appear in the report's `environment` section.
+
+Recovery is conditional on the declared JSON config corresponding to the
+config variable at runtime and on the supported literal registry pattern.
+CapCov parses the module without executing it. It reports visible shadowing,
+reassignment, mutation, or registry escape as unresolved. The inferred edge
+does not establish route-inventory completeness.
+
+### Run the legacy CLI
+
+Use the default `nix run . -- …` for v2 configs, evidence, and executable
+producers. Use `nix run .#capcov-v1 -- …` for upstream v1 artifacts and
+plugins. The legacy app runs upstream revision
+`1130bc00439e99959aff562e12725e8fb438e8ac`.
+
+The upstream default app uses a core installation. For legacy Go/HAR
+discovery with the Tree-sitter adapter, run the same revision's
+`capcov-treesitter` package. Then use `capcov-v1` for legacy HAR observation,
+reconciliation, reporting, and gating.
+
+```sh
+nix run github:millstonehq/capcov/1130bc00439e99959aff562e12725e8fb438e8ac#capcov-treesitter -- discover --target . --out capcov.capabilities.json
+```
