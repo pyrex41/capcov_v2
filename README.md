@@ -17,6 +17,13 @@ The current workflow focuses on HTTP services. CapCov helps you discover routes 
 - [Set up your service](docs/setup.md): discover routes, capture traffic, and gate your CI run.
 - [How it works](docs/how-it-works.md): follow one route from evidence to verdict, and see when missing traffic means “unknown.”
 - [Add API checks](docs/checks.md): compare OpenAPI, require JUnit cases, or replay requests and verify SQLite changes.
+- [Research and technology](docs/foundations.md): where CapCov comes from, and what Tree-sitter, SCIP, and Shen/JIT each contribute.
 - [Evidence and worker protocol](docs/evidence.md): formats and interfaces for producers and contributors.
 
-The CLI runs via Nix on macOS ARM64 and Linux x86-64. Python collects evidence and [Shen/JIT](https://github.com/tizoc/shen-jit) runs the route comparison. To build and test both on your platform, run `nix flake check -L`.
+## Where it comes from
+
+CapCov v2 is a clean-sheet successor to [CapCov v1](https://github.com/millstonehq/capcov), using the [v1 fork](https://github.com/pyrex41/capcov/tree/2deb6c8d730a2b2b335f842dfd09e7076e7c8303) as its behavioral reference. [Software Reflexion Models](https://doi.org/10.1145/222124.222136) inform how it compares accounts of a system. [Reversa](https://arxiv.org/abs/2605.18684) is a related approach to recovering traceable specifications and making gaps explicit. CapCov focuses on checking selected claims against source and execution evidence.
+
+Tree-sitter finds route declarations; optional [SCIP](https://github.com/sourcegraph/scip) indexes connect captured handler references to their definitions. [Shen/JIT](https://github.com/tizoc/shen-jit) runs the rules that turn the inventories into findings.
+
+The CLI runs via Nix on macOS ARM64 and Linux x86-64. To build and test it on your platform, run `nix flake check -L`.
