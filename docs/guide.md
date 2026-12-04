@@ -1,8 +1,8 @@
 # Learn what a port needs to preserve
 
-Imagine replacing a notes API. Its end-to-end test lists and creates notes. Is that everything a replacement needs to support? You'll compare the existing service's source and traffic, find a missing observation, and see how that becomes a test for the port.
+Imagine replacing a notes API. Its end-to-end test lists and creates notes. Is that everything a replacement needs to support? You'll compare the existing service's source and traffic, find a missing observation, and then run a stateful multi-step journey against the compiled Go service.
 
-From the checkout root, run the commands below with [Nix](https://nixos.org/download/) and flakes enabled, on macOS ARM64 or Linux x86-64. The example uses a checked-in HAR (an HTTP traffic recording), so you don't need to start the API.
+From the checkout root, run the commands below with [Nix](https://nixos.org/download/) and flakes enabled, on macOS ARM64 or Linux x86-64. The first step uses a checked-in HAR (an HTTP traffic recording), so you don't need to start the API.
 
 ```sh
 config=examples/go-har/capcov.toml
@@ -12,20 +12,26 @@ nix run . -- --config "$config" --work "$work" observe --har examples/go-har/e2e
 nix run . -- --config "$config" --work "$work" explain 'POST /notes/{id}/archive'
 ```
 
-`discover` reads the [Go source](../examples/go-har/main.go). `observe` reads the traffic recording. Both save their evidence in `$work`; the commands above hide their JSON output so you see just the report from `explain`. Its `findings` array includes this route (excerpt):
+`discover` reads the [Go source](../examples/go-har/main.go). `observe` reads the traffic recording. Both save their `capcov-evidence/v2` envelopes in `$work`; `explain` reports the finding for that route (with normalized canonical shape `POST /notes/{param}/archive`):
 
 ```json
 {
-  "surface": "POST /notes/{id}/archive",
+  "surface": "POST /notes/{param}/archive",
+  "surface_tuple": ["http", "POST", "/notes/{param}/archive"],
   "cell": "static_only",
-  "static_support": [[["POST", "/notes/{id}/archive"], "archiveNote", "main.go", 21]],
-  "runtime_support": [],
-  "runtime_complete": true
+  "discovered": {
+    "status": "present",
+    "complete": true,
+    "support": [["static_surface", [["http", "POST", "/notes/{id}/archive"], "archiveNote", "main.go", 29]]]
+  },
+  "exercised": {
+    "status": "absent",
+    "complete": true,
+    "support": []
+  },
+  "failure_kind": "static_only"
 }
 ```
-
-- `static_support` points to `archiveNote` in `main.go`.
-- `runtime_support` is empty, and `runtime_complete` is `true`. Within this recording, CapCov has enough evidence to call it a gap.
 
 Run `check` for the full report:
 
@@ -37,7 +43,7 @@ nix run . -- --config "$config" --work "$work" check
 | --- | --- | --- | --- |
 | `GET /notes` | Yes | Yes | `both` |
 | `POST /notes` | Yes | Yes | `both` |
-| `POST /notes/{id}/archive` | Yes | No | `static_only` |
+| `POST /notes/{param}/archive` | Yes | No | `static_only` |
 
 Now ask the same question as CI:
 
@@ -45,20 +51,28 @@ Now ask the same question as CI:
 nix run . -- --config "$config" --work "$work" gate
 ```
 
-Expect `"verdict":"fail"` and exit status `1`. That's a gap in what you've verified about the old service. It doesn't tell you whether archive works or what the port should do.
+Expect `"verdict":"fail"` and exit status `1`.
 
 ## Why missing traffic can mean two things
 
-In a complete recording, no archive request means the scenario didn't exercise the route. In a partial recording, a missing request tells you less: it might simply have gone unrecorded. CapCov reports `unresolved` in that case instead of `static_only`. The same distinction applies to routes missing from discovery.
+In a complete recording, no archive request means the scenario didn't exercise the route. In a partial recording, a missing request tells you less: it might simply have gone unrecorded. CapCov reports `unresolved` in that case instead of `static_only`.
 
 Your work directory keeps the evidence for one run. Reuse it within that run; start a fresh one for a new capture or changed inputs.
 
-## Turn the gap into a porting check
+## Run stateful journeys with `--serve`
 
-1. **Investigate the old service.** Seed a known note, exercise `POST /notes/1/archive`, and inspect the response and what changed. Record the new scenario if you want it counted in coverage.
-2. **Write down the behavior you intend to preserve.** For example, if callers rely on a `200` and the note being archived, add a [replay case](checks.md#replay-an-http-request) for the response and a [SQLite assertion](checks.md#verify-a-sqlite-change) if the replacement should preserve that database effect. If the port changes storage, prefer a check on an observable API effect. An incumbent bug you intend to fix belongs in an explicit new expectation.
-3. **Run the same expectations against the replacement.** Start it with an equivalent fixture and collect evidence in a fresh work directory for that implementation. CapCov checks the port against the expectations you supplied. It does not compare two work directories or establish equivalence outside the cases you checked.
+[examples/go-har/capcov-stateful.toml](../examples/go-har/capcov-stateful.toml) adds `[runtime]` build/serve commands, a multi-step stateful journey (`POST /notes` -> capture dynamic `id` -> `POST /notes/{id}/archive` -> `GET /notes` asserting `"archived": true`), and boundary `[vectors]` (with zero SQLite dependency):
 
-Next: [set up CapCov on your service](setup.md), or read [how it works](how-it-works.md) for the decision rules and what a pass proves.
+```sh
+work2=$(mktemp -d)
+nix run . -- --config examples/go-har/capcov-stateful.toml --work "$work2" discover >/dev/null
+nix run . -- --config examples/go-har/capcov-stateful.toml --work "$work2" replay --serve
+```
 
-The [example fixture](../examples/go-har) comes from CapCov commit `2deb6c8d730a2b2b335f842dfd09e7076e7c8303` and includes its [MIT license](../examples/go-har/LICENSE).
+If an implementation returns `200 OK` on `POST /notes/{id}/archive` without actually persisting `archived = true`, step 2 (`GET /notes`) catches the no-op mutation bug immediately.
+
+For porting, run `capcov record --out expectations.json` on a passing incumbent work directory, point the replacement's policy at `expectations.json` under `[expectations]`, and use `capcov diff` and `capcov gate` to track regressions vs intentional `[[expectations.overrides]]`.
+
+Next: [set up CapCov on your service](setup.md), or read [how it works](how-it-works.md).
+
+The [example fixture](../examples/go-har) derives from CapCov commit `2deb6c8d730a2b2b335f842dfd09e7076e7c8303` and includes its [MIT license](../examples/go-har/LICENSE).

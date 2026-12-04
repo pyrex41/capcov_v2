@@ -1,111 +1,80 @@
-# Add checks to your CI gate
+# Add checks and porting governance
 
-Use these checks when route coverage alone doesn't answer your question:
+CapCov v2 combines contract parity, behavioral replay, differential porting, fault schedules, and specification governance inside `kernel/worker.shen`.
 
-| Question | Check |
-| --- | --- |
-| Does the implementation match the API spec? | [OpenAPI parity](#compare-with-openapi) |
-| Did a specific test pass? | [JUnit outcomes](#require-junit-test-cases) |
-| What did this request return or change? | [HTTP and SQLite replay](#replay-an-http-request) |
-| Which function does this Python configuration select? | [Registry dispatch](#resolve-a-python-registry-dispatch) |
+## OpenAPI and OpenSpec 3-way parity (`[contract]`)
 
-## Compare with OpenAPI
-
-Point the policy at an OpenAPI 3.0 or 3.1 JSON file relative to the source root. Omit `prefix` unless the API is mounted under a path such as `/api`; leave off the trailing slash.
+Configure OpenAPI 3.0/3.1 JSON and/or OpenSpec Markdown (`### Requirement:` / `#### Scenario:`):
 
 ```toml
 [contract.openapi]
 document = "api/openapi.json"
 prefix = "/api"
+
+[contract.openspec]
+root = "openspec"
 ```
 
-Run `discover`, `observe`, and `gate` as usual. Each route now has three statuses: **declared** in the spec, **discovered** in source, and **exercised** in traffic. For example, `present / present / absent` means the implementation agrees with the spec but the captured scenario didn't exercise it.
+Each surface has three statuses: **declared**, **discovered**, and **exercised**. Use `[[contract.exemptions]]` with exact `(declared, discovered, exercised)` triples and a `reason`.
 
-The inventory covers operations under `paths`. Path Item references and unsupported paths become gaps; server selection, callbacks, webhooks, and schema validation are out of scope. The document joins the source snapshot, so update the source digest if you rebind a recorded HAR.
+## Stateful journeys, boundary vectors, and EFSM flows
 
-Replace top-level exemptions with `contract.exemptions` when enabling parity. Give the exact status triple you intend to accept:
-
-```toml
-[[contract.exemptions]]
-surface = "POST /api/notes/{id}/archive"
-declared = "present"
-discovered = "present"
-exercised = "absent"
-reason = "The archive route is exercised in a separate test suite."
-```
-
-An exemption can't turn an unknown status into an accepted gap. `explain` accepts either the spec or source parameter spelling.
-
-## Require JUnit test cases
-
-List the exact test IDs required for each named outcome. The trusted command runs from the policy directory and writes a fresh JUnit report to `CAPCOV_JUNIT`. Include the test sources and relevant inputs in your snapshot globs.
+Multi-step journeys (`[replay.journeys.<name>]`) support HTTP and CLI steps with `capture`, traversal-safe `{var}` interpolation, `json`, `json_predicates`, `text_equals`/`text_contains`, `file_digests`, and fixture-confined `sqlite` `before`/`after` checks:
 
 ```toml
-[outcomes]
-command = ["sh", "-c", 'python -m pytest --junitxml="$CAPCOV_JUNIT"']
-required = { archive = ["tests.test_notes::test_archive"] }
-```
+[replay.journeys.create-and-archive]
+steps = [
+  { method = "POST", path = "/notes", request_json = { title = "ship it" }, status = 201, json_predicates = { "/id" = { exists = true, type = "string", min_length = 1 } }, capture = { id = { json = "/id" } } },
+  { method = "POST", path = "/notes/{id}/archive", status = 200, json = { "/archived" = true } },
+  { method = "GET", path = "/notes", status = 200, json = { "/0/archived" = true } },
+]
 
-After `discover`, run `outcomes` with the same config and work directory. A required case must appear exactly once and pass, and the command must exit zero. When configured, `gate` requires this evidence; `check` and `explain` show which cases are missing, ambiguous, skipped, or failing.
-
-## Replay an HTTP request
-
-Start the candidate service at `[observe].origin`. Set up its initial data, then declare the expected status and any response fields:
-
-```toml
-[replay.cases.anonymous-read]
-method = "GET"
-path = "/notes"
-status = 200
-json = {"/favorited" = false}
-```
-
-After `discover`, run `replay` with the same config and work directory. Cases run in declaration order without following redirects. Use `request_json` to send a JSON body. Response assertions use JSON pointers; `""` refers to the whole value. Selected values and a body digest can appear in evidence, so choose fields suitable for CI logs.
-
-`gate` requires the configured replay evidence. Status-only checks read headers; JSON and SQLite checks enforce a 1 MiB response-body limit. If replay is interrupted before publication, reset the fixture and start a fresh work directory: a request may already have changed service state. An unresolved result after a mutating request prevents later cases from running.
-
-### Verify a SQLite change
-
-A `200` alone doesn't tell you whether a note was archived. Add a before-and-after assertion to check the row:
-
-```toml
-[replay.cases.archive]
+[vectors.archive-missing]
 method = "POST"
-path = "/notes/1/archive"
-status = 200
-
-[[replay.cases.archive.sqlite]]
-database = "fixtures/notes.sqlite3"
-table = "notes"
-key = { id = 1 }
-column = "archived"
-before = { value = 0 }
-after = { value = 1 }
+path = "/notes/missing/archive"
+status = 404
 ```
 
-CapCov opens the existing database read-only, relative to the policy directory. Use SQL identifiers for the table and columns; key values are bound parameters. A failed precondition withholds the request. A successful HTTP response with an unchanged row fails the after assertion.
+Configure `[flows]` (`initial_facts`, `max_states`, `max_depth`, `[[flows.transitions]]`) to synthesize minimal prerequisite journeys via `capcov flows` (and execute them via `capcov replay` or `capcov flows --execute`). Unreachable guarded transitions emit `unreachable-efsm-transition` and block `gate`.
 
-Use `{ value = ... }` for a text, integer, or real value. Booleans compare as SQLite integers. `{ null = true }` means SQL NULL in an existing row; `{ absent = true }` means no row. Multiple matching rows are unresolved. Reset the fixture before each run and isolate it from concurrent writers.
+## Differential porting (`record`, `[expectations]`, `diff`)
 
-## Resolve a Python registry dispatch
+1. Run the passing, complete incumbent pipeline and export expectations:
+   `capcov --config incumbent/capcov.toml --work inc-work record --out expectations.json`
+2. Pin `expectations.json` in the candidate policy:
+   ```toml
+   [expectations]
+   path = "expectations.json"
+   sha256 = "<64-hex>"
 
-For a module-level function that chooses from a literal registry, CapCov can use the selected JSON settings to recover the target. For example:
+   [[expectations.overrides]]
+   kind = "vector"
+   key = "archive-missing"
+   incumbent = "fail"
+   expected = "pass"
+   reason = "Fixed incumbent 200-on-missing bug to return 404"
+   ```
+3. Run `capcov diff inc-work cand-work` to inspect surface, branch, store, journey, and vector deltas. A one-sided delta reports `unknown` when the other run lacks the scoped evidence needed to establish absence. Redundant or mismatched overrides fail `gate` as `obsolete_overrides`.
 
-```python
-ARCHIVERS = {"sqlite": archive_sqlite, "memory": archive_memory}
+## Deterministic fault qualification (`[faults]`)
 
-def archive_note():
-    return ARCHIVERS[settings["backend"]]()
-```
+Configure `[faults]` (`max_schedules`, `inject = ["timeout", "http_503", "crash_before", "crash_after"]`, `ops`, `stores`) and run `capcov faults [--serve]`. `worker.shen` checks every schedule for:
+- `effect_applied_twice` (non-idempotent retry after indeterminate `info` event)
+- `acknowledged_effect_lost` (`ok` acknowledgment missing durable store effect)
+- `silent_partial_commit` (the same failed operation's effect is present in some monitored stores and missing from others)
+- `pending_operation_unresolved` (unsettled `info` / `invoke` forces `unresolved`)
 
-```toml
-[[environment.python]]
-file = "routes.py"
-config = "settings.json"
-variable = "settings"
-caller = "archive_note"
-```
+Choose a monitored store set that shares the tested effects for cross-store qualification. The proxy's `crash_before` disconnects the client before forwarding the request. `crash_after` drops the response after the upstream operation returns. To qualify a crash between in-process side effects, instrument the target and collect the resulting history and snapshots through a trusted faults producer.
 
-Both files are relative to the source root and enter the snapshot. With `{"backend":"sqlite"}` in `settings.json`, the report names `archive_sqlite` and shows the candidate and call locations. Findings link entries to handlers with matching names and source files; entries for non-route callers appear in the report's `environment` section.
+## FODA feature variability (`[features]`) and 3-tier claims (`[[claims]]`)
 
-Each entry must resolve one dispatch. CapCov parses the module without running it and reports unsupported patterns, visible reassignment, shadowing, mutation, or registry escape as unresolved. The result depends on the declared JSON being the config used at runtime and does not establish route-inventory completeness.
+Define `mandatory`, `optional`, `alt` (XOR), `or`, `requires`, `excludes`, `[features.profiles.<name>]`, and `[features.surfaces]`. Select a profile via `--profile NAME` or `[features].active`. Deselected-only surfaces are scoped out cleanly (`scoped_out_surfaces`), while live traffic hitting a deselected surface fails `gate` with `deselected-feature-active`.
+
+Track behavioral claims across three tiers (`confirmed`, `inferred`, `gap`) in `[[claims]]` or a SHA-256 pinned `[claims_file]`:
+- `confirmed`: requires `>= 1` bound runtime check (`journey:`, `vector:`, `outcome:`, `fault:`) all passing.
+- `inferred`: fails unless promoted or explicitly `waived = true` with `reason`.
+- `gap`: fails as `open-behavioral-gap` unless `waived = true` with `reason`; a waived gap whose bound checks now pass fails as `obsolete-gap-waiver`.
+
+## JUnit outcomes (`[outcomes]`) and Python dispatch recovery (`[[environment.python]]`)
+
+`capcov outcomes` collects `CAPCOV_JUNIT` into `outcomes.json` and adjudicates via `judge-role`. `[[environment.python]]` recovers literal-registry dispatches into `call_edge(..., "config-recovered", ...)` facts or `env-recovery-unresolved` blind spots.

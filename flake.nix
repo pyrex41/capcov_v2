@@ -85,7 +85,11 @@
           pkgs = nixpkgs.legacyPackages.${system};
           packages = self.packages.${system};
         in {
-          integration = pkgs.runCommand "capcov-integration" {} ''
+          integration = pkgs.runCommand "capcov-integration" {
+            nativeBuildInputs = [ pkgs.go ];
+          } ''
+            export HOME="$TMPDIR"
+            export GOCACHE="$TMPDIR/go-cache"
             capcov=${packages.default}/bin/capcov
             example=${self}/examples/go-har
             work=$(mktemp -d)
@@ -108,7 +112,7 @@
             assert {row["surface"]: row["cell"] for row in report["findings"]} == {
                 "GET /notes": "both",
                 "POST /notes": "both",
-                "POST /notes/{id}/archive": "static_only",
+                "POST /notes/{param}/archive": "static_only",
             }, report
             PY
 

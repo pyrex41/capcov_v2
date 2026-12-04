@@ -1,94 +1,100 @@
 # Set up CapCov on your service
 
-Start from the [notes API policy](../examples/go-har/capcov.toml). For a live run, you need two inputs: a query that recognizes how your app registers routes, and a test command that records HTTP traffic.
+Start from [examples/go-har/capcov.toml](../examples/go-har/capcov.toml) for static + HAR coverage, or [examples/go-har/capcov-stateful.toml](../examples/go-har/capcov-stateful.toml) for managed `--serve` stateful replay and boundary vectors.
 
-## 1. Describe your route declarations
+## 1. Three-root confinement
 
-Set `[capcov].source` to your source root, relative to the policy file. The adapter's `globs` are relative to that root. Include route sources and any build or test inputs you want the run bound to.
+CapCov separates policy, untrusted code, mutable fixtures, and run state:
 
-The [built-in Go example](../examples/go-har/capcov.toml) captures a route's `@path` and `@handler` from calls such as `route("GET /notes", listNotes)`. CapCov reports unclassified calls to `route`, `http.Handle`, and `http.HandleFunc` that the adapter recognizes as candidates.
+- `--config PATH` (**Policy Root**): Directory holding `capcov.toml`, pinned `[plugins.*]`, `expectations.json`, and `[claims_file]`. Works when mounted `0500` read-only.
+- `--target DIR` (**Target Root**): Source snapshot, repo contracts, and SCIP exports. Defaults to `Policy Root / [capcov].source`.
+- `--fixture-root DIR` (**Fixture Root**): Mutable SQLite databases and CLI/replay fixture files. Defaults to Policy Root.
+- `--work DIR` (**Work Directory**): Writable `0700` directory owned by the current user, locked via `<work>/lock`, holding `key`, `run.json`, staged runtime binaries, and sealed evidence.
 
-For another language or multiple route styles, add a `[[adapters]]` entry per profile:
+All roots reject symlinks and `..` path escapes.
+
+## 2. Describe your surface declarations (`[[adapters]]`)
+
+Set `[capcov].source` relative to `--target` (default `"."`). Each `[[adapters]]` entry declares:
 
 | Field | What to provide |
 | --- | --- |
-| `name` | `"treesitter-routes"` |
-| `language`, `suffixes` | The Tree-sitter language and filename suffixes to scan |
-| `globs` | Files that enter the source snapshot |
-| `query` | One `@route`, `@path`, and `@handler` per match. Use `@method` for a separate verb, or put the verb and path in one string literal. |
-| `candidate_query` | The wider set of possible registrations, captured as `@route`. Capture the same syntax node as `query` where they overlap. |
+| `name` | Adapter profile name (e.g. `"treesitter-routes"`). |
+| `surface_kind` | `"http"` (default), `"cli"`, `"rpc"`, or `"fn"`. |
+| `language`, `suffixes` | Tree-sitter language and file suffixes to scan. |
+| `globs` | Files entering the source snapshot. |
+| `query` | Tree-sitter query capturing `@handler` plus `@path`/`@method` (HTTP), `@subcommand`/`@args` (CLI), `@service`/`@method` (RPC), or `@module`/`@symbol` (fn). |
+| `candidate_query` | Optional wider candidate query (`@route`) to surface unclassified registrations as blind spots. |
+| `mount_prefix` | Optional router mount prefix composed onto discovered HTTP paths. |
+| `branch_nodes` / `exception_nodes` | Optional AST node types inside handlers tracked as opt-in `static_branch` obligations. |
+| `call_query` | Optional custom Tree-sitter query for AST `call_edge` / `unresolved_call` extraction. |
 
-An unmatched candidate becomes a blind spot. The combined inventory is complete only when every profile finishes without gaps. Scope the queries to the declarations you intend to check; build tags, indirect registrations, mounts, and route trees may need their own adapter. See the [producer protocol](evidence.md#executable-producers) for supplying an executable adapter.
+You can also configure `[[store_profiles]]` (`name`, `language`, `entity`, `op_kind`, `query` or `pattern`) to emit `store_op` facts, and `[graph]` (`must_reach`, `forbid_reach`) invariants.
 
-## 2. Record a test run
+## 3. Managed `--serve` and `[runtime]`
 
-Set `[observe].origin` to the scheme, host, and port your tests use:
+To build and supervise the service under test on an ephemeral `127.0.0.1` port:
 
 ```toml
-[observe]
-origin = "http://127.0.0.1:18431"
-complete = true
+[runtime]
+build = ["go", "build", "-o", "{binary}", "."]
+serve = ["{binary}"]
+ready_path = "/notes"
+ready_timeout_seconds = 10.0
 ```
 
-Set `complete = true` only if your command records the whole intended scenario at that origin; use `false` for a partial capture.
+`discover` stages the compiled binary at `<work>/runtime/service` and binds `runtime_binary_sha256` into `run.json`. `observe --serve`, `replay --serve`, and `faults --serve` verify that digest, spawn the service with `PORT` / `CAPCOV_PORT` / `CAPCOV_ORIGIN` / `BASE_URL` / `CAPCOV_FIXTURE_ROOT`, and seal `<work>/runtime-observe.json` for `observe --serve`.
 
-Give `observe` a command that builds and starts the service as needed, runs the tests, and writes the HAR to the path in `CAPCOV_HAR`. The command runs from your current directory, so invoke CapCov from where the test command expects to run.
+### Isolate untrusted target execution
 
-```sh
-config=capcov.toml
-work=$(mktemp -d)
-nix run . -- --config "$config" --work "$work" discover
-nix run . -- --config "$config" --work "$work" observe --capture ./test/capture-har
-nix run . -- --config "$config" --work "$work" gate
+Direct execution inherits the verifier's user and environment. The root checks govern CapCov's own file access. For untrusted worktrees, run target commands through an externally managed sandbox, container, VM, or separate OS identity. Configure its trusted launcher in the verifier policy:
+
+```toml
+[execution]
+launcher = ["/opt/holdout/bin/isolated-run"]
 ```
 
-Here `./test/capture-har` stands for your own recorder script. The [example's Playwright recorder](../examples/go-har/e2e/run.mjs) shows how to write to `CAPCOV_HAR`: pass it as the `recordHar.path` and close the browser context to flush the file. CapCov checks the source before capture and again before publishing.
+CapCov invokes the launcher with a purpose followed by the command and its arguments. The purposes are `build`, `serve`, `capture`, `outcomes`, and `cli-replay`. The launcher receives a minimal `PATH` and `LANG`, plus the inputs for that purpose:
 
-For a recorded fixture instead, use `observe --har PATH`. Set `observe.recorded_sha256` to the SHA-256 of that HAR (for example, from `shasum -a 256 PATH`). Set `observe.recorded_source_sha256` to `binding.source_sha256` from `discover` for the source that produced the recording.
-
-The built-in HAR producer looks at requests to your chosen origin. It credits `2xx` and `3xx` responses. Use `ignore_paths = ["/favicon.ico", "/static/**"]` to exclude unrelated traffic, or `ignore_statuses = [401, 404]` for expected negative tests. Ignored entries neither count toward coverage nor create blind spots. `ignore_statuses` accepts values from `400` to `599`. Neither filter is accepted with `[plugins.observe]`.
-
-Evidence omits HAR query strings, headers, and bodies, but can still contain concrete URL paths, including values in route parameters. Use fixture URLs without secrets in path segments if you share reports.
-
-## 3. Decide what CI should require
-
-Run `check` for the full report, `explain 'POST /notes/{id}/archive'` for a single route, and `gate` for the CI exit status. Use the same config and work directory for all commands in one run.
-
-| Exit status | Meaning |
+| Purpose | Inputs for the launcher |
 | --- | --- |
-| `0` | `gate` passed, or `check`/`explain` produced a report. |
-| `1` | `gate` produced a failing verdict. |
-| `2` | CapCov could not run the command. Read `operational_failure` on stderr. |
+| `build` | Target working directory and `CAPCOV_BUILD_OUTPUT` for the staged binary. |
+| `serve` | Target working directory, `CAPCOV_STAGED_BINARY`, `CAPCOV_FIXTURE_ROOT`, and the port and origin variables above. |
+| `capture` | `CAPCOV_HAR` for the output, plus `BASE_URL` and `CAPCOV_ORIGIN` when an origin is configured. |
+| `outcomes` | Target working directory and `CAPCOV_JUNIT` for the output. |
+| `cli-replay` | Fixture working directory, `CAPCOV_FIXTURE_ROOT`, and the replay command's arguments and standard input. |
 
-To include a route even when neither side reports it, add it to the top-level `targets` list, for example `targets = ["GET /health"]`. To accept a known gap, record the route, the expected gap cell, and a reason:
+Keep the launcher outside the target's writable roots. It must expose only the files, writable outputs, and endpoints each purpose needs. For example, expose the dedicated runtime staging directory for a build while keeping its parent work directory private. Keep the policy root, evidence, run key, and verifier credentials outside the target's view. For managed services, the launcher must make the isolated service reachable on the assigned loopback port and tear down its sandbox when the launch ends. CapCov delegates enforcement to the launcher. A command that simply forwards the arguments provides direct execution.
 
-```toml
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Archive is exercised by a separate suite."
-```
+Pinned producer plugins run as trusted verifier extensions. If one executes target code, it must enforce the same isolation. Publish only the redacted gate report to the coding agent, while keeping the producer and replay output, stderr, and work files private.
 
-An exemption applies to the named gap. Once the gap is gone, an obsolete exemption fails the gate until you remove or update it. To require agreement with OpenAPI or verify what a handler actually does, see [Add API checks](checks.md).
+## 4. Observe runtime traffic
 
-## Resolve handler locations with SCIP
+- **HTTP HAR (`--har` or `--capture`):** Credits `200..399` as `runtime_surface`, records `400..499` as `runtime_negative_surface`, and flags `500..599` or malformed URLs as `unresolved`. Use `ignore_paths` and `ignore_statuses` to filter expected noise.
+- **CLI transcripts (`--cli` or `[cli].transcript`):** JSONL entries with `subcommands`/`argv` and `exit_code` (`0` positive, `1..255` negative, signals/timeouts `unresolved`).
+- **RPC logs (`--rpc` or `[rpc].log`):** JSONL entries with `service`, `method`, `status` (`"OK"`/`0` positive, client/auth errors negative, `"INTERNAL"`/`"UNAVAILABLE"` `unresolved`).
+- **Branch traces (`--branch-trace` or `[observe].branch_trace`):** JSONL entries `{"surface": ..., "branch_id": ..., "trace_id": ...}` issuing `branch-trace/v2`.
 
-To link captured handler references to definitions, export a SCIP index for the same source snapshot with `scip print --json`. Include files containing the definitions in the snapshot globs.
+## 5. SCIP index resolution (`[scip]`)
+
+Export a SCIP index as JSON (`scip print --json`) for the exact `source_sha256`:
 
 ```toml
 [scip]
-path = "index.scip.json" # Relative to the policy file.
-sha256 = "<SHA-256 of the JSON export>"
-source_sha256 = "<source_sha256 from the discovery binding>"
-columns = "utf8" # Match the indexer: utf8, utf16, or utf32.
+path = "index.scip.json"
+sha256 = "<SHA-256 of index.scip.json>"
+source_sha256 = "<source_sha256 from discover>"
+columns = "utf8"
 ```
 
-`check` and `explain` show resolution results. Missing or ambiguous definitions fail the gate when SCIP is configured; a changed source binding or index digest is an operational failure. SCIP uses built-in discovery and does not grant inventory completeness.
+`capcov/scip.py` normalizes occurrences into order-independent `scip-relations/v2` (`relations_sha256`), emits `handler_symbol` and `scip` `call_edge` rows, and flags `scip-unindexed-file`, `scip-duplicate-definition`, and `scip-unresolved-handler`.
 
-## Use an existing v1 setup
+## 6. Holdout CI gates (`gate --redact`)
 
-Use `nix run .#capcov-v1 -- …` for upstream v1 artifacts and plugins. It runs upstream revision `1130bc00439e99959aff562e12725e8fb438e8ac`. For legacy Go discovery, use that revision's Tree-sitter package, then return to `capcov-v1` for observation and judgment:
+In autonomous or holdout CI workflows, isolate target execution as described above, mount the policy directory read-only outside `--target`, and run `capcov --config ... --target ... --fixture-root ... --work ... gate --redact`. `--redact` retains `surface`, `journey`, `step`, `vector`, `failure_kind`, `verdict`, and pass/fail booleans while stripping expected/observed payload literals, `body_sha256`, SQLite keys/cells, concrete URL parameter values, and holdout reasons. HTTP and CLI surfaces use matching static or contract shapes where available. Unmatched inputs receive a generic surface label. Operational failures return exit status `2` with a generic error code.
 
-```sh
-nix run github:millstonehq/capcov/1130bc00439e99959aff562e12725e8fb438e8ac#capcov-treesitter -- discover --target . --out capcov.capabilities.json
-```
+| Exit status | Meaning |
+| --- | --- |
+| `0` | `gate` passed, `outcomes`/`replay`/`faults` passed, or non-gating command succeeded. |
+| `1` | `gate`, `outcomes`, `replay`, or `faults` failed. |
+| `2` | Operational failure (`{"operational_failure": "..."}` on stderr). |

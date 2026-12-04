@@ -1,7 +1,6 @@
 """Collect fresh JUnit outcomes from a configured test command."""
 
 from collections import defaultdict
-import os
 from pathlib import Path
 import tempfile
 from xml.etree import ElementTree
@@ -9,15 +8,38 @@ from xml.etree import ElementTree
 from . import commands, evidence
 
 ISSUER = evidence.producer_identity("outcomes", "junit-xml", Path(__file__).read_bytes())
-RELATION = "test_observations"
-PREDICATE = "junit-outcomes/v1"
+RELATION = "test_observation"
+PREDICATE = "junit-outcomes/v2"
 
 
 def _local_name(tag):
     return tag.rsplit("}", 1)[-1]
 
 
-def collect(spec, directory, binding=None):
+def required_policy(config):
+    outcome_spec = config.get("outcomes")
+    if outcome_spec is None:
+        return None
+    if not isinstance(outcome_spec, dict) or "command" not in outcome_spec or "required" not in outcome_spec:
+        raise ValueError("[outcomes] requires 'command' and 'required'")
+    required = outcome_spec["required"]
+    if (
+        not isinstance(required, dict)
+        or not required
+        or any(
+            not isinstance(name, str)
+            or not name
+            or not isinstance(cases, list)
+            or not cases
+            or any(not isinstance(c, str) or not c for c in cases)
+            for name, cases in required.items()
+        )
+    ):
+        raise ValueError("outcomes.required must map outcome names to nonempty test lists")
+    return [[name, cases] for name, cases in sorted(required.items())]
+
+
+def collect(spec, directory, binding=None, *, launcher=None):
     command = spec["command"]
     if not isinstance(command, list) or not command or any(
         not isinstance(arg, str) or not arg for arg in command
@@ -25,12 +47,12 @@ def collect(spec, directory, binding=None):
         raise ValueError("outcomes.command must contain a program and optional arguments")
     with tempfile.TemporaryDirectory() as temporary:
         report = Path(temporary) / "junit.xml"
-        exit_status = commands.run(
-            command, cwd=directory, env={**os.environ, "CAPCOV_JUNIT": str(report)},
-        )
-        if not report.is_file():
-            raise ValueError("test command produced no JUnit evidence")
-        raw = report.read_bytes()
+        argv, env = commands.target_invocation(command, launcher, "outcomes", {"CAPCOV_JUNIT": str(report)})
+        exit_status = commands.run(argv, cwd=directory, env=env)
+        try:
+            raw = evidence._read_regular_nofollow(report)
+        except FileNotFoundError as exc:
+            raise ValueError("test command produced no JUnit evidence") from exc
     try:
         tree = ElementTree.fromstring(raw)
     except ElementTree.ParseError as exc:
@@ -42,9 +64,11 @@ def collect(spec, directory, binding=None):
         if _local_name(case.tag) != "testcase":
             continue
         name = case.get("name")
-        if not name:
-            raise ValueError("JUnit test case has no name")
+        if not name or any(c in name for c in "\r\n\0"):
+            raise ValueError("JUnit test case has invalid or missing name")
         classname = case.get("classname")
+        if classname and any(c in classname for c in "\r\n\0"):
+            raise ValueError("JUnit test case has invalid classname")
         identifier = f"{classname}::{name}" if classname else name
         child_tags = {_local_name(child.tag) for child in case}
         status = next(
@@ -56,53 +80,17 @@ def collect(spec, directory, binding=None):
         {"rel": "command_exit", "args": [exit_status]},
         *[
             {"rel": RELATION, "args": [identifier, statuses]}
-            for identifier, statuses in observed.items()
+            for identifier, statuses in sorted(observed.items())
         ],
     ]
     closed = (
         [{"rel": RELATION, "scope_args": [binding["run_id"], binding["policy_sha256"]], "predicate": PREDICATE}]
         if binding is not None else []
     )
+    evidence.validate_rows("outcomes", facts, closed, [])
     return {
         "artifact_sha256": evidence.digest(raw),
         "facts": facts,
         "closed": closed,
         "unresolved": [],
-    }
-
-
-def judge(spec, envelope):
-    if envelope is None:
-        return {"verdict": "unresolved", "reason": "no test outcome evidence published"}
-    exit_status = None
-    observed = {}
-    for row in envelope["facts"]:
-        if row["rel"] == "command_exit":
-            if exit_status is not None:
-                raise ValueError("duplicate command_exit fact")
-            exit_status, = row["args"]
-        elif row["rel"] == RELATION:
-            identifier, statuses = row["args"]
-            if identifier in observed:
-                raise ValueError(f"duplicate {RELATION} fact: {identifier}")
-            observed[identifier] = statuses
-        else:
-            raise ValueError(f"unexpected outcomes fact relation: {row['rel']}")
-    if exit_status is None:
-        raise ValueError("outcomes evidence missing command_exit")
-    findings = []
-    for outcome, cases in sorted(spec["required"].items()):
-        checks = []
-        for case in cases:
-            case_observed = observed.get(case, [])
-            status = case_observed[0] if len(case_observed) == 1 else ("ambiguous" if case_observed else "missing")
-            checks.append({"test": case, "status": status})
-        findings.append({
-            "outcome": outcome, "tests": checks,
-            "verdict": "pass" if all(row["status"] == "passed" for row in checks) else "fail",
-        })
-    passed = bool(envelope["closed"]) and exit_status == 0 and all(row["verdict"] == "pass" for row in findings)
-    return {
-        "verdict": "pass" if passed else "fail", "findings": findings,
-        "exit_status": exit_status, "artifact_sha256": envelope["artifact_sha256"],
     }

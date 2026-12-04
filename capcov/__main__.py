@@ -1,329 +1,1137 @@
-"""CapCov's source-bound evidence pipeline."""
+"""CapCov v2 (capcov-evidence/v2) source-bound evidence pipeline and CLI."""
 
 import argparse
-import fcntl
-import hmac
-import os
 from pathlib import Path
-import secrets
-import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 
-from . import commands, contract, environment, evidence, outcomes, plugin, producers, replay, scip
-from .http import normalize_ignore_pattern, origin, shape, surface
+from . import (
+    __version__,
+    claims,
+    commands,
+    contract,
+    environment,
+    evidence,
+    faults,
+    features,
+    flows,
+    outcomes,
+    plugin,
+    porting,
+    producers,
+    replay,
+    scip,
+    surfaces,
+)
 from .worker import Worker, WorkerFailure
 
-
-def write(path, value, *, durable=False):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-        temporary = Path(output.name)
-        try:
-            output.write(evidence.canonical(value) + b"\n")
-            if durable:
-                output.flush()
-                os.fsync(output.fileno())
-            output.close()
-            temporary.replace(path)
-            if durable:
-                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            temporary.unlink(missing_ok=True)
+DEFAULT_BUDGET = 100_000
 
 
-def mac(key, ticket):
-    return hmac.digest(key, b"capcov-run/v1\0" + evidence.canonical(ticket), "sha256").hex()
-
-
-def local_key(path, create):
-    flags = os.O_NOFOLLOW | os.O_NONBLOCK
-    if create and not path.exists():
-        with tempfile.NamedTemporaryFile(dir=path.parent) as output:
-            output.write(secrets.token_bytes(32))
-            output.flush()
-            os.fsync(output.fileno())
-            try:
-                os.link(output.name, path)
-            except FileExistsError:
-                pass
-    with os.fdopen(os.open(path, flags | os.O_RDONLY), "rb") as stream:
-        entry = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(entry.st_mode) or entry.st_mode & 0o077
-                or entry.st_uid != os.geteuid() or entry.st_size != 32):
-            raise ValueError("run key must be a private 32-byte file owned by the current user")
-        key = stream.read(33)
-    if len(key) != 32:
-        raise ValueError("invalid run key size")
-    return key
-
-
-def project(path):
-    config_bytes = path.read_bytes()
+def _load_config(config_path):
+    config_file = Path(config_path)
+    evidence._check_not_symlink(config_file, "config file")
+    evidence._check_not_symlink(config_file.parent, "policy root")
+    config_bytes = evidence._read_regular_nofollow(config_file)
+    policy_sha256 = evidence.digest(config_bytes)
     config = tomllib.loads(config_bytes.decode("utf-8"))
-    adapters = config["adapters"]
-    if "scip" in config and "static" in config.get("plugins", {}):
-        raise ValueError("SCIP resolution requires built-in static discovery")
-    if not adapters or any(adapter["name"] != "treesitter-routes" for adapter in adapters):
-        raise ValueError("configure at least one treesitter-routes adapter")
-    for adapter in adapters:
-        if adapter["language"] != "go" or "candidate_query" in adapter:
-            suffixes = adapter.get("suffixes")
-            if not isinstance(suffixes, list) or not suffixes or any(
-                not isinstance(suffix, str) or not suffix.startswith(".") for suffix in suffixes
+    if not isinstance(config, dict):
+        raise ValueError("configuration root must be a TOML table")
+    return config_file, config_bytes, policy_sha256, config
+
+
+def _validate_adapters(config, *, has_static_plugin):
+    adapters = config.get("adapters", [])
+    if not isinstance(adapters, list):
+        raise ValueError("adapters must be an array of tables")
+    if not adapters and not has_static_plugin:
+        raise ValueError("configure at least one [[adapters]] entry")
+    for idx, adapter in enumerate(adapters):
+        if not isinstance(adapter, dict):
+            raise ValueError(f"adapters[{idx}] must be a table")
+        lang = adapter.get("language")
+        globs = adapter.get("globs")
+        query = adapter.get("query")
+        if not isinstance(lang, str) or not lang:
+            raise ValueError(f"adapters[{idx}].language must be a nonempty string")
+        if (
+            not isinstance(globs, list)
+            or not globs
+            or any(not isinstance(g, str) or not g for g in globs)
+        ):
+            raise ValueError(f"adapters[{idx}].globs must be a nonempty list of glob strings")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError(f"adapters[{idx}].query must be a nonempty query string")
+        surface_kind = adapter.get("surface_kind", "http")
+        if surface_kind not in {"http", "cli", "rpc", "fn"}:
+            raise ValueError(f"adapters[{idx}].surface_kind must be http, cli, rpc, or fn")
+        if "suffixes" in adapter:
+            suffixes = adapter["suffixes"]
+            if (
+                not isinstance(suffixes, list)
+                or not suffixes
+                or any(not isinstance(s, str) or not s.startswith(".") for s in suffixes)
             ):
-                raise ValueError("a discovery profile requires nonempty source suffixes")
-            if not adapter.get("candidate_query"):
-                raise ValueError("a discovery profile requires a candidate query")
-    root = path.parent / config["capcov"]["source"]
+                raise ValueError(f"adapters[{idx}].suffixes must be nonempty strings starting with '.'")
+    return adapters
+
+
+def _validate_observe_spec(observe_spec, *, has_observe_plugin):
+    if observe_spec is None:
+        return None, [], []
+    if not isinstance(observe_spec, dict):
+        raise ValueError("[observe] must be a table")
+    if has_observe_plugin and ("ignore_paths" in observe_spec or "ignore_statuses" in observe_spec):
+        raise ValueError("observe filters require built-in HAR observation")
+    expected_origin = surfaces.origin(observe_spec["origin"]) if "origin" in observe_spec else None
+    ignore_paths = observe_spec.get("ignore_paths", [])
+    if not isinstance(ignore_paths, list) or any(not isinstance(p, str) for p in ignore_paths):
+        raise ValueError("observe.ignore_paths must be a list of path patterns starting with '/'")
+    ignore_paths = [surfaces.normalize_ignore_pattern(p) for p in ignore_paths]
+    ignore_statuses = observe_spec.get("ignore_statuses", [])
+    if not isinstance(ignore_statuses, list) or any(
+        type(s) is not int or not 400 <= s <= 599 for s in ignore_statuses
+    ):
+        raise ValueError("observe.ignore_statuses must be a list of 4xx/5xx HTTP status integers")
+    return expected_origin, ignore_paths, ignore_statuses
+
+
+def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
+    config_file, _, policy_sha256, config = _load_config(config_path)
+
+    capcov_cfg = config.get("capcov", {})
+    if not isinstance(capcov_cfg, dict):
+        raise ValueError("[capcov] must be a table")
+    source_setting = capcov_cfg.get("source", ".")
+    if not isinstance(source_setting, str) or not source_setting:
+        raise ValueError("capcov.source must be a nonempty relative path string")
+
+    policy_root, target_root, resolved_fixture_root = evidence.resolve_roots(
+        config_path=config_file,
+        target_dir=target_dir,
+        fixture_root=fixture_root,
+        source_setting=source_setting,
+    )
+
+    launcher = commands.execution_launcher(config)
+    plugin_specs = config.get("plugins", {})
+    if not isinstance(plugin_specs, dict):
+        raise ValueError("[plugins] must be a table")
+    unknown_plugins = set(plugin_specs) - set(evidence.ROLES)
+    if unknown_plugins:
+        raise ValueError(f"unsupported plugin role(s): {sorted(unknown_plugins)}")
+
+    if "scip" in config and "static" in plugin_specs:
+        raise ValueError("SCIP resolution requires built-in static discovery")
+
+    adapters = _validate_adapters(config, has_static_plugin=("static" in plugin_specs))
+
     patterns = sorted({pattern for adapter in adapters for pattern in adapter["globs"]})
+    if not patterns and "source_patterns" in capcov_cfg:
+        raw_patterns = capcov_cfg["source_patterns"]
+        if (
+            not isinstance(raw_patterns, list)
+            or not raw_patterns
+            or any(not isinstance(p, str) or not p for p in raw_patterns)
+        ):
+            raise ValueError("capcov.source_patterns must be a nonempty list of globs")
+        patterns = sorted(set(raw_patterns))
+
     contract_spec = config.get("contract")
-    openapi = contract.config(contract_spec["openapi"]) if contract_spec is not None else None
-    if openapi is not None and config.get("exemptions"):
-        raise ValueError("migrate two-way exemptions to contract.exemptions")
+    openapi = None
+    openspec = None
+    if contract_spec is not None:
+        if not isinstance(contract_spec, dict):
+            raise ValueError("[contract] must be a table")
+        if "openapi" in contract_spec:
+            openapi = contract.config(contract_spec["openapi"])
+        if "openspec" in contract_spec:
+            openspec = contract.openspec_config(contract_spec["openspec"])
+            patterns = sorted({*patterns, *openspec[1]})
+        if (openapi is not None or openspec is not None) and config.get("exemptions"):
+            raise ValueError("migrate two-way exemptions to contract.exemptions")
+        if openapi is None and openspec is None and "contract" not in plugin_specs:
+            raise ValueError("configure contract.openapi, contract.openspec, or plugins.contract")
+
     recovery = list(environment.entries(config.get("environment", {})))
     required_files = {entry[field] for entry in recovery for field in ("file", "config")}
     if openapi is not None:
         required_files.add(openapi[0])
-    source_id, files = evidence.snapshot(root, patterns, required_files)
-    observe_spec = config["observe"]
-    if "observe" in config.get("plugins", {}) and (
-        "ignore_paths" in observe_spec or "ignore_statuses" in observe_spec
-    ):
-        raise ValueError("observe filters require built-in HAR observation")
-    expected_origin = origin(observe_spec["origin"])
-    ignore_paths = observe_spec.get("ignore_paths", [])
-    if not isinstance(ignore_paths, list) or any(not isinstance(p, str) for p in ignore_paths):
-        raise ValueError("observe.ignore_paths must be a list of path patterns starting with '/'")
-    ignore_paths = [normalize_ignore_pattern(p) for p in ignore_paths]
-    ignore_statuses = observe_spec.get("ignore_statuses", [])
-    if not isinstance(ignore_statuses, list) or any(
-        type(s) is not int or not 400 <= s <= 599
-        for s in ignore_statuses
-    ):
-        raise ValueError("observe.ignore_statuses must be a list of 4xx/5xx HTTP status integers")
-    return (config, evidence.digest(config_bytes), adapters, root, patterns, source_id, files,
-            expected_origin, ignore_paths, ignore_statuses, openapi, recovery, sorted(required_files))
+
+    source_id, files = evidence.snapshot(target_root, patterns, required_files)
+
+    observe_spec = config.get("observe")
+    expected_origin, ignore_paths, ignore_statuses = _validate_observe_spec(
+        observe_spec, has_observe_plugin=("observe" in plugin_specs)
+    )
+
+    # Validate FODA profile early if [features] is configured or --profile is given
+    validated_foda = features.validate_profile(config.get("features"), profile=profile)
+
+    return {
+        "config": config,
+        "config_file": config_file,
+        "policy_root": policy_root,
+        "target_root": target_root,
+        "fixture_root": resolved_fixture_root,
+        "policy_sha256": policy_sha256,
+        "adapters": adapters,
+        "patterns": patterns,
+        "source_id": source_id,
+        "files": files,
+        "expected_origin": expected_origin,
+        "ignore_paths": ignore_paths,
+        "ignore_statuses": ignore_statuses,
+        "openapi": openapi,
+        "openspec": openspec,
+        "recovery": recovery,
+        "required_files": sorted(required_files),
+        "plugin_specs": plugin_specs,
+        "launcher": launcher,
+        "validated_foda": validated_foda,
+    }
 
 
-def capture(args, config, source_id):
+def _build_issuers(plugin_specs, *, has_openapi, has_openspec):
+    issuers = {
+        "static": [producers.STATIC],
+        "observe": [
+            producers.OBSERVE,
+            producers.OBSERVE_HAR,
+            producers.OBSERVE_CLI,
+            producers.OBSERVE_RPC,
+            producers.OBSERVE_BRANCH,
+        ],
+        "outcomes": [outcomes.ISSUER],
+        "replay": [replay.ISSUER],
+        "faults": [faults.ISSUER],
+    }
+    if has_openapi and not has_openspec:
+        issuers["contract"] = [contract.ISSUER]
+    elif has_openspec and not has_openapi:
+        issuers["contract"] = [contract.OPENSPEC_ISSUER]
+    else:
+        issuers["contract"] = [contract.ISSUER, contract.OPENSPEC_ISSUER]
+
+    for role, spec in plugin_specs.items():
+        issuers[role] = [plugin.identity(role, spec)]
+    return issuers
+
+
+def _resolve_cli_binary(config, *, target_root, work_root, for_discover, launcher=None):
+    cli_spec = config.get("cli")
+    if not isinstance(cli_spec, dict):
+        return None, None
+    if "build" in cli_spec:
+        if for_discover:
+            return commands.build_runtime(
+                cli_spec, target_root=target_root, stage_dir=work_root / "cli", launcher=launcher,
+            )
+        staged = work_root / "cli" / "service"
+        if staged.exists():
+            return staged, evidence.digest(commands._read_regular_file_bytes(staged))
+        return None, None
+    if "binary" in cli_spec:
+        rel = cli_spec["binary"]
+        if rel == "{runtime}":
+            rt_bin = work_root / "runtime" / "service"
+            if rt_bin.exists():
+                return rt_bin, evidence.digest(commands._read_regular_file_bytes(rt_bin))
+            return None, None
+        path = evidence.confine_path(target_root, rel, must_exist=True)
+        return path, evidence.digest(evidence._read_regular_nofollow(path))
+    if "binary_sha256" in cli_spec:
+        sha = cli_spec["binary_sha256"]
+        if not isinstance(sha, str) or not evidence.DIGEST.fullmatch(sha):
+            raise ValueError("cli.binary_sha256 must be a 64-hex SHA-256 digest")
+        return None, sha
+    return None, None
+
+
+def _collect_har_bytes(args, config, source_id, *, origin_url, launcher):
     if args.capture:
         if args.har:
             raise ValueError("choose a capture command or a recorded HAR")
         with tempfile.TemporaryDirectory() as temp:
-            har = Path(temp) / "run.har"
+            har_path = Path(temp) / "run.har"
+            env = {"CAPCOV_HAR": str(har_path)}
+            if origin_url is not None:
+                env["BASE_URL"] = origin_url
+                env["CAPCOV_ORIGIN"] = origin_url
+            command, env = commands.target_invocation(args.capture, launcher, "capture", env)
             try:
-                status = commands.run(args.capture, env={**os.environ, "CAPCOV_HAR": str(har)})
+                status = commands.run(command, env=env)
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("capture command timed out") from exc
             if status:
                 raise ValueError(f"capture command exited with status {status}")
-            return har.read_bytes()
-    if not args.har:
-        raise ValueError("observe requires --har or --capture")
-    data = args.har.read_bytes()
-    if evidence.digest(data) != config["observe"].get("recorded_sha256"):
-        raise ValueError("recorded HAR is outside the configured capture binding")
-    if source_id != config["observe"].get("recorded_source_sha256"):
-        raise ValueError("recorded HAR source snapshot mismatch")
-    return data
+            try:
+                return evidence._read_regular_nofollow(har_path)
+            except FileNotFoundError as exc:
+                raise ValueError("capture command did not produce CAPCOV_HAR") from exc
+    if args.har:
+        if "observe" not in config:
+            raise ValueError("configure [observe] before using --har")
+        data = evidence._read_regular_nofollow(args.har)
+        if evidence.digest(data) != config["observe"].get("recorded_sha256"):
+            raise ValueError("recorded HAR is outside the configured capture binding")
+        if source_id != config["observe"].get("recorded_source_sha256"):
+            raise ValueError("recorded HAR source snapshot mismatch")
+        return data
+    return None
 
 
-def worker_evidence(envelope):
-    facts = [[row["rel"], row["args"]] for row in envelope["facts"]]
-    closed = [[row["rel"], row["scope_args"], row["predicate"]] for row in envelope["closed"]]
-    return [envelope["producer"]["class"], facts, closed, envelope["unresolved"]]
+def _run_discover(proj, work_root, key):
+    config = proj["config"]
+    policy_root = proj["policy_root"]
+    target_root = proj["target_root"]
+    policy_sha = proj["policy_sha256"]
+    source_id = proj["source_id"]
+    files = proj["files"]
+    adapters = proj["adapters"]
+    plugin_specs = proj["plugin_specs"]
 
-
-def run(args):
-    if args.command == "discover":
-        args.work.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = args.work.stat()
-    if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
-        raise ValueError("work directory must be owned by the current user and protected from other writers")
-    with (args.work / "lock").open("ab") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("another CapCov command is using this work directory") from exc
-        return run_locked(args)
-
-
-def run_locked(args):
-    (config, policy, adapters, root, patterns, source_id, files, expected_origin,
-     ignore_paths, ignore_statuses, openapi, recovery, required_files) = project(args.config)
-    work = args.work
-    ticket_path = work / "run.json"
-
-    def verify_inputs():
-        evidence.verify_snapshot(root, patterns, source_id, required_files)
-        if evidence.digest(args.config.read_bytes()) != policy:
-            raise ValueError("policy changed during the request")
-
-    specs = config.get("plugins", {})
-    if set(specs) - {"static", "observe"}:
-        raise ValueError("unsupported plugin role")
-    profiled = len(adapters) != 1 or "candidate_query" in adapters[0]
-    issuers = {
-        "static": producers.PROFILE_STATIC if profiled else producers.STATIC,
-        "observe": producers.OBSERVE,
-    }
-    for role, spec in specs.items():
-        issuers[role] = plugin.identity(role, spec)
-    contract_scope = [source_id, policy]
-    if openapi is not None:
-        issuers["contract"] = contract.ISSUER
-    declaration = None
-    if openapi is not None and args.command == "discover":
-        facts, gaps = contract.inventory(files, *openapi)
-        closed = [] if gaps else [{
-            "rel": contract.RELATION, "scope_args": contract_scope, "predicate": contract.PREDICATE,
-        }]
-        evidence.validate_rows("contract", facts, closed, gaps)
-        declaration = facts, closed, gaps
-    key = local_key(work / "key", args.command == "discover")
-    if args.command == "discover" and not ticket_path.exists():
-        nonce = secrets.token_hex(32)
-        binding = {
-            "source_sha256": source_id, "source_patterns": patterns, "verification": "exact",
-            "policy_sha256": policy, "run_id": evidence.digest(bytes.fromhex(nonce)), "nonce": nonce,
-        }
-        if required_files:
-            binding["source_files"] = required_files
-        write(ticket_path, {"binding": binding, "authentication": mac(key, binding)}, durable=True)
-    ticket = evidence.parse(ticket_path.read_bytes())
-    binding = ticket["binding"]
-    if not hmac.compare_digest(ticket["authentication"], mac(key, binding)):
-        raise ValueError("run authentication failed")
-    if binding["source_sha256"] != source_id or binding["policy_sha256"] != policy:
-        raise ValueError("source snapshot or policy mismatch, use a new run directory")
-    static_scope = [source_id, policy] if profiled else [source_id]
-    static_predicate = "route-profile-inventory/v1" if profiled else "go-query-inventory/v1"
-    runtime_scope = [binding["run_id"], *expected_origin]
-    if args.command in {"discover", "observe"}:
-        role = "static" if args.command == "discover" else "observe"
-        identity = issuers[role]
-        destination = work / f"{role}.json"
-        if role == "observe" and args.capture and destination.exists():
-            raise ValueError("runtime evidence already published, use a new run directory")
-        if role == "static":
-            relation, scope, witness = "static_surface", static_scope, static_predicate
-            complete, har = True, None
-        else:
-            relation, scope, witness = "runtime_surface", runtime_scope, "har-capture-inventory/v1"
-            complete, har = config["observe"].get("complete") is True, capture(args, config, source_id)
-        if role in specs:
-            spec = specs[role]
-            body = plugin.collect({**spec, "path": args.config.parent / spec["path"]},
-                                  identity, binding, scope, files, har)
-            facts, closed, blind = body["facts"], body["closed"], body["unresolved"]
-        else:
-            rows, blind = (producers.discover(files, adapters) if role == "static"
-                           else producers.observe(
-                               har, expected_origin,
-                               ignore_paths=ignore_paths, ignore_statuses=ignore_statuses,
-                           ))
-            facts = [{"rel": relation, "args": row} for row in rows]
-            closed = [{"rel": relation, "scope_args": scope, "predicate": witness}] if complete and not blind else []
-        evidence.validate_rows(role, facts, closed, blind)
-        if closed and (not complete or blind or closed != [
-            {"rel": relation, "scope_args": scope, "predicate": witness}
-        ]):
-            raise ValueError("producer asserted unauthorized completeness")
-        verify_inputs()
-        envelope = evidence.seal(
-            key, identity, binding, artifact_sha256=evidence.digest(har) if har is not None else None,
-            facts=facts, closed=closed, unresolved=blind,
+    rt_sha = None
+    if "runtime" in config:
+        _, rt_sha = commands.build_runtime(
+            config["runtime"],
+            target_root=target_root,
+            stage_dir=work_root / "runtime",
+            launcher=proj["launcher"],
         )
-        publications = [(destination, envelope)]
-        if declaration is not None:
-            declaration_facts, declaration_closed, gaps = declaration
-            publications.append((work / "contract.json", evidence.seal(
-                key, contract.ISSUER, binding, facts=declaration_facts,
-                closed=declaration_closed, unresolved=gaps,
-            )))
-        for path, publication in publications:
-            if path.exists() and path.read_bytes() != evidence.canonical(publication) + b"\n":
-                raise ValueError("evidence already published with different bytes, use a new run directory")
-        for path, publication in publications:
-            if not path.exists():
-                write(path, publication)
-        return envelope, 0
+    _, cli_sha = _resolve_cli_binary(
+        config, target_root=target_root, work_root=work_root, for_discover=True, launcher=proj["launcher"],
+    )
 
-    outcome_spec = config.get("outcomes")
-    if outcome_spec is not None:
-        required = outcome_spec["required"]
-        if not isinstance(required, dict) or not required or any(
-            not name or not isinstance(cases, list) or not cases
-            or any(not isinstance(case, str) or not case for case in cases)
-            for name, cases in required.items()
+    foda_profile = proj["validated_foda"]["profile"] if proj["validated_foda"] is not None else None
+
+    ticket_path = work_root / "run.json"
+    if not ticket_path.exists():
+        binding = evidence.issue_run_ticket(
+            work_root,
+            key,
+            source_sha256=source_id,
+            policy_sha256=policy_sha,
+            source_patterns=proj["patterns"],
+            source_files=proj["required_files"] or None,
+            binary_sha256=cli_sha,
+            runtime_binary_sha256=rt_sha,
+            profile=foda_profile,
+        )["binding"]
+    else:
+        binding = evidence.verify_run_ticket(
+            work_root,
+            key,
+            expected_source_sha256=source_id,
+            expected_policy_sha256=policy_sha,
+        )
+        if rt_sha is not None and binding.get("runtime_binary_sha256") != rt_sha:
+            raise ValueError("runtime binary digest changed, use a new run directory")
+        if cli_sha is not None and binding.get("binary_sha256") != cli_sha:
+            raise ValueError("CLI binary digest changed, use a new run directory")
+
+    issuers = _build_issuers(
+        plugin_specs,
+        has_openapi=(proj["openapi"] is not None),
+        has_openspec=(proj["openspec"] is not None),
+    )
+
+    static_scope = [source_id, policy_sha]
+    static_issuer = issuers["static"][0]
+    if "static" in plugin_specs:
+        body = plugin.collect(
+            plugin_specs["static"],
+            static_issuer,
+            binding,
+            static_scope,
+            files,
+            policy_root=policy_root,
+        )
+        static_facts, static_closed, static_blind = body["facts"], body["closed"], body["unresolved"]
+    else:
+        env_facts, env_unresolved = environment.collect(proj["recovery"], files)
+        resolved_sites = {(r["args"][3], r["args"][4]) for r in env_facts if r["rel"] == "call_edge"}
+        scip_spec = config.get("scip")
+        locations = {} if scip_spec is not None else None
+        static_cfg = config.get("static", {})
+        if not isinstance(static_cfg, dict):
+            raise ValueError("[static] must be a table")
+        disc_facts, disc_blind = producers.discover(
+            files,
+            adapters,
+            locations=locations,
+            mounts=config.get("mounts", ()),
+            branch_queries=static_cfg.get("branch_queries", ()),
+            call_queries=static_cfg.get("call_queries", ()),
+            store_profiles=config.get("store_profiles", ()),
+            use_scip=(scip_spec is not None),
+            resolved_sites=resolved_sites,
+        )
+        if scip_spec is not None:
+            _, scip_facts, scip_gaps, relations_sha = scip.resolve(
+                scip_spec,
+                target_root,
+                source_id,
+                files,
+                locations,
+                disc_facts,
+                ast_calls=env_facts,
+            )
+            static_facts = scip_facts
+            static_blind = evidence._ordered([*disc_blind, *env_unresolved, *scip_gaps])
+            static_closed = (
+                [
+                    {"rel": "static_surface", "scope_args": static_scope, "predicate": "static-inventory/v2"},
+                    {"rel": "call_edge", "scope_args": [source_id, relations_sha], "predicate": "scip-graph/v2"},
+                ]
+                if not static_blind
+                else []
+            )
+        else:
+            static_facts = evidence._ordered([*disc_facts, *env_facts])
+            static_blind = evidence._ordered([*disc_blind, *env_unresolved])
+            static_closed = (
+                [{"rel": "static_surface", "scope_args": static_scope, "predicate": "static-inventory/v2"}]
+                if not static_blind
+                else []
+            )
+
+    evidence.validate_rows("static", static_facts, static_closed, static_blind)
+    static_envelope = evidence.seal(
+        key,
+        static_issuer,
+        binding,
+        artifact_sha256=None,
+        facts=static_facts,
+        closed=static_closed,
+        unresolved=static_blind,
+    )
+    publications = [(work_root / "static.json", static_envelope)]
+
+    if "contract" in config:
+        contract_scope = [source_id, policy_sha]
+        contract_issuer = issuers["contract"][0]
+        if "contract" in plugin_specs:
+            body = plugin.collect(
+                plugin_specs["contract"],
+                contract_issuer,
+                binding,
+                contract_scope,
+                files,
+                policy_root=policy_root,
+            )
+            c_facts, c_closed, c_blind = body["facts"], body["closed"], body["unresolved"]
+        else:
+            c_facts = []
+            c_closed = []
+            c_blind = []
+            if proj["openapi"] is not None:
+                oa_rows, oa_gaps = contract.inventory(files, *proj["openapi"])
+                c_facts.extend(oa_rows)
+                c_blind.extend(oa_gaps)
+                if not oa_gaps:
+                    c_closed.append({
+                        "rel": contract.RELATION,
+                        "scope_args": contract_scope,
+                        "predicate": contract.PREDICATE,
+                    })
+            if proj["openspec"] is not None:
+                os_rows, os_gaps = contract.openspec_inventory(files, proj["openspec"])
+                c_facts.extend(os_rows)
+                c_blind.extend(os_gaps)
+                if not os_gaps:
+                    c_closed.append({
+                        "rel": contract.RELATION,
+                        "scope_args": contract_scope,
+                        "predicate": contract.OPENSPEC_PREDICATE,
+                    })
+            if c_blind:
+                c_closed = []
+        evidence.validate_rows("contract", c_facts, c_closed, c_blind)
+        publications.append((
+            work_root / "contract.json",
+            evidence.seal(
+                key,
+                contract_issuer,
+                binding,
+                artifact_sha256=None,
+                facts=c_facts,
+                closed=c_closed,
+                unresolved=c_blind,
+            ),
+        ))
+
+    evidence.verify_snapshot(target_root, proj["patterns"], source_id, proj["required_files"])
+    if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
+        raise ValueError("policy changed during the request")
+
+    for path, publication in publications:
+        if path.exists() and evidence._read_regular_nofollow(path) != evidence.canonical(publication) + b"\n":
+            raise ValueError("evidence already published with different bytes, use a new run directory")
+    for path, publication in publications:
+        if not path.exists():
+            evidence.write_canonical(path, publication, durable=True)
+
+    return static_envelope, 0
+
+
+def _run_observe(args, proj, work_root, key):
+    config = proj["config"]
+    policy_root = proj["policy_root"]
+    target_root = proj["target_root"]
+    fixture_root = proj["fixture_root"]
+    policy_sha = proj["policy_sha256"]
+    source_id = proj["source_id"]
+    plugin_specs = proj["plugin_specs"]
+
+    binding = evidence.verify_run_ticket(
+        work_root, key, expected_source_sha256=source_id, expected_policy_sha256=policy_sha
+    )
+    run_id = binding["run_id"]
+    destination = work_root / "observe.json"
+    if (args.capture or args.serve) and destination.exists():
+        raise ValueError("runtime evidence already published, use a new run directory")
+
+    cli_spec = config.get("cli", {})
+    rpc_spec = config.get("rpc", {})
+    observe_spec = config.get("observe", {}) or {}
+
+    def _collect_modalities(active_origin, serve_meta):
+        all_facts = []
+        all_closed = []
+        all_blind = []
+        artifacts = []
+
+        har_bytes = _collect_har_bytes(
+            args,
+            config,
+            source_id,
+            origin_url=f"{active_origin[0]}://{active_origin[1]}:{active_origin[2]}" if active_origin else None,
+            launcher=proj["launcher"],
+        )
+
+        cli_bytes = None
+        if args.cli is not None:
+            cli_bytes = evidence._read_regular_nofollow(args.cli)
+        elif isinstance(cli_spec, dict) and isinstance(cli_spec.get("transcript"), str):
+            cli_path = evidence.confine_path(fixture_root, cli_spec["transcript"], must_exist=True)
+            cli_bytes = evidence._read_regular_nofollow(cli_path)
+
+        rpc_bytes = None
+        if args.rpc is not None:
+            rpc_bytes = evidence._read_regular_nofollow(args.rpc)
+        elif isinstance(rpc_spec, dict) and isinstance(rpc_spec.get("log"), str):
+            rpc_path = evidence.confine_path(fixture_root, rpc_spec["log"], must_exist=True)
+            rpc_bytes = evidence._read_regular_nofollow(rpc_path)
+
+        branch_bytes = None
+        if args.branch_trace is not None:
+            branch_bytes = evidence._read_regular_nofollow(args.branch_trace)
+        elif isinstance(observe_spec.get("branch_trace"), str) and observe_spec["branch_trace"]:
+            bt_rel = observe_spec["branch_trace"]
+            bt_cand = fixture_root / bt_rel
+            bt_root = fixture_root if bt_cand.exists() else policy_root
+            bt_path = evidence.confine_path(bt_root, bt_rel, must_exist=True)
+            branch_bytes = evidence._read_regular_nofollow(bt_path)
+
+        if "observe" in plugin_specs:
+            p_spec = plugin_specs["observe"]
+            p_issuer = plugin.identity("observe", p_spec)
+            if har_bytes is not None:
+                if active_origin is None:
+                    raise ValueError("HAR observation requires [observe].origin or --serve")
+                p_scope = [run_id, *active_origin]
+                art_key, art_bytes = "har", har_bytes
+                artifacts.append(("har", har_bytes))
+            elif cli_bytes is not None:
+                cli_sha = binding.get("binary_sha256") or binding.get("runtime_binary_sha256") or ("0" * 64)
+                p_scope = [run_id, cli_sha]
+                art_key, art_bytes = "transcript", cli_bytes
+                artifacts.append(("cli", cli_bytes))
+            elif rpc_bytes is not None:
+                auth = rpc_spec.get("authority")
+                if not auth:
+                    raise ValueError("RPC observation requires [rpc].authority")
+                p_scope = [run_id, auth]
+                art_key, art_bytes = "rpc_log", rpc_bytes
+                artifacts.append(("rpc", rpc_bytes))
+            else:
+                raise ValueError("observe requires --har, --capture, --cli, or --rpc")
+            body = plugin.collect(
+                p_spec,
+                p_issuer,
+                binding,
+                p_scope,
+                proj["files"],
+                artifact_key=art_key,
+                artifact_bytes=art_bytes,
+                policy_root=policy_root,
+            )
+            all_facts.extend(body["facts"])
+            all_closed.extend(body["closed"])
+            all_blind.extend(body["unresolved"])
+            issuer_used = p_issuer
+        else:
+            issuer_used = producers.OBSERVE
+            if har_bytes is not None:
+                if active_origin is None:
+                    raise ValueError("HAR observation requires [observe].origin or --serve")
+                artifacts.append(("har", har_bytes))
+                h_facts, h_blind = producers.observe_har(
+                    har_bytes,
+                    active_origin,
+                    ignore_paths=proj["ignore_paths"],
+                    ignore_statuses=proj["ignore_statuses"],
+                )
+                all_facts.extend(h_facts)
+                all_blind.extend(h_blind)
+                if observe_spec.get("complete") is True and not h_blind:
+                    all_closed.append({
+                        "rel": "runtime_surface",
+                        "scope_args": [run_id, *active_origin],
+                        "predicate": "har-capture/v2",
+                    })
+            if cli_bytes is not None:
+                artifacts.append(("cli", cli_bytes))
+                cli_sha = binding.get("binary_sha256") or binding.get("runtime_binary_sha256") or ("0" * 64)
+                c_facts, c_blind = producers.observe_cli(
+                    cli_bytes,
+                    cli_sha,
+                    ignore_exits=cli_spec.get("ignore_exits", ()),
+                    subcommand_prefixes=cli_spec.get("subcommand_prefixes", ()),
+                )
+                all_facts.extend(c_facts)
+                all_blind.extend(c_blind)
+                if cli_spec.get("complete", True) is True and not c_blind:
+                    all_closed.append({
+                        "rel": "runtime_surface",
+                        "scope_args": [run_id, cli_sha],
+                        "predicate": "cli-transcript/v2",
+                    })
+            if rpc_bytes is not None:
+                auth = rpc_spec.get("authority")
+                if not isinstance(auth, str) or not auth:
+                    raise ValueError("RPC observation requires [rpc].authority")
+                artifacts.append(("rpc", rpc_bytes))
+                r_facts, r_blind = producers.observe_rpc(
+                    rpc_bytes,
+                    auth,
+                    ignore_statuses=rpc_spec.get("ignore_statuses", ()),
+                )
+                all_facts.extend(r_facts)
+                all_blind.extend(r_blind)
+                if rpc_spec.get("complete", True) is True and not r_blind:
+                    all_closed.append({
+                        "rel": "runtime_surface",
+                        "scope_args": [run_id, auth],
+                        "predicate": "rpc-capture/v2",
+                    })
+            if branch_bytes is not None:
+                artifacts.append(("branch_trace", branch_bytes))
+                b_facts, b_blind = producers.observe_branch_trace(branch_bytes)
+                all_facts.extend(b_facts)
+                all_blind.extend(b_blind)
+                if not b_blind:
+                    all_closed.append(producers.branch_trace_witness(binding))
+
+        if not artifacts:
+            raise ValueError("observe requires --har, --capture, --cli, or --rpc")
+        if all_blind:
+            all_closed = []
+
+        if len(artifacts) == 1:
+            artifact_sha256 = evidence.digest(artifacts[0][1])
+        else:
+            manifest = [[label, evidence.digest(raw)] for label, raw in sorted(artifacts)]
+            artifact_sha256 = evidence.digest(evidence.canonical(manifest))
+
+        return issuer_used, artifact_sha256, all_facts, all_closed, all_blind, serve_meta
+
+    if args.serve:
+        if "runtime" not in config:
+            raise ValueError("observe --serve requires [runtime] configuration")
+        if not args.capture:
+            raise ValueError("observe --serve requires --capture <command>")
+        expected_rt_sha = binding.get("runtime_binary_sha256")
+        if not expected_rt_sha:
+            raise ValueError("discover must build or bind [runtime] before observe --serve")
+        rt_bin = work_root / "runtime" / "service"
+        with commands.ManagedService(
+            config["runtime"],
+            target_root=target_root,
+            fixture_root=fixture_root,
+            binary_path=rt_bin,
+            expected_binary_sha256=expected_rt_sha,
+            launcher=proj["launcher"],
+        ) as (scheme, host, port, _, bin_sha):
+            issuer_used, artifact_sha256, facts, closed, blind, serve_meta = _collect_modalities(
+                (scheme, host, port), (bin_sha, [scheme, host, port])
+            )
+    else:
+        issuer_used, artifact_sha256, facts, closed, blind, serve_meta = _collect_modalities(
+            proj["expected_origin"], None
+        )
+
+    evidence.validate_rows("observe", facts, closed, blind)
+    evidence.verify_snapshot(target_root, proj["patterns"], source_id, proj["required_files"])
+    if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
+        raise ValueError("policy changed during the request")
+
+    if serve_meta is not None:
+        bin_sha, origin_tuple = serve_meta
+        evidence.seal_runtime_observe(
+            work_root,
+            key,
+            binding,
+            binary_sha256=bin_sha,
+            origin_tuple=origin_tuple,
+        )
+
+    envelope = evidence.seal(
+        key,
+        issuer_used,
+        binding,
+        artifact_sha256=artifact_sha256,
+        facts=facts,
+        closed=closed,
+        unresolved=blind,
+    )
+    if destination.exists():
+        if evidence._read_regular_nofollow(destination) != evidence.canonical(envelope) + b"\n":
+            raise ValueError("evidence already published with different bytes, use a new run directory")
+    else:
+        evidence.write_canonical(destination, envelope, durable=True)
+    return envelope, 0
+
+
+def _run_outcomes(proj, work_root, key):
+    config = proj["config"]
+    policy_root = proj["policy_root"]
+    target_root = proj["target_root"]
+    policy_sha = proj["policy_sha256"]
+    source_id = proj["source_id"]
+    plugin_specs = proj["plugin_specs"]
+
+    outcomes_req = outcomes.required_policy(config)
+    if outcomes_req is None:
+        raise ValueError("configure [outcomes] before collecting outcomes evidence")
+
+    binding = evidence.verify_run_ticket(
+        work_root, key, expected_source_sha256=source_id, expected_policy_sha256=policy_sha
+    )
+    destination = work_root / "outcomes.json"
+    if destination.exists():
+        raise ValueError("outcomes evidence already published, use a new run directory")
+
+    scope = [binding["run_id"], binding["policy_sha256"]]
+    if "outcomes" in plugin_specs:
+        p_spec = plugin_specs["outcomes"]
+        issuer = plugin.identity("outcomes", p_spec)
+        body = plugin.collect(
+            p_spec,
+            issuer,
+            binding,
+            scope,
+            proj["files"],
+            policy_root=policy_root,
+        )
+        artifact_sha256 = evidence.digest(evidence.canonical(body))
+        facts, closed, unresolved = body["facts"], body["closed"], body["unresolved"]
+    else:
+        issuer = outcomes.ISSUER
+        launcher = proj["launcher"]
+        collected = outcomes.collect(
+            config["outcomes"], target_root if launcher else policy_root, binding, launcher=launcher,
+        )
+        artifact_sha256 = collected["artifact_sha256"]
+        facts, closed, unresolved = collected["facts"], collected["closed"], collected["unresolved"]
+
+    evidence.validate_rows("outcomes", facts, closed, unresolved)
+    evidence.verify_snapshot(target_root, proj["patterns"], source_id, proj["required_files"])
+    if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
+        raise ValueError("policy changed during the request")
+
+    envelope = evidence.seal(
+        key,
+        issuer,
+        binding,
+        artifact_sha256=artifact_sha256,
+        facts=facts,
+        closed=closed,
+        unresolved=unresolved,
+    )
+    with Worker() as worker:
+        report = worker.judge_role(
+            DEFAULT_BUDGET,
+            "outcomes",
+            scope,
+            evidence.worker_envelope(envelope),
+            outcomes_req,
+        )
+    evidence.write_canonical(destination, envelope, durable=True)
+    result = {**report, "binding": binding}
+    return result, int(report["verdict"] != "pass")
+
+
+def _execute_replay(proj, work_root, key, *, use_serve, include_configured=True):
+    config = proj["config"]
+    policy_root = proj["policy_root"]
+    target_root = proj["target_root"]
+    fixture_root = proj["fixture_root"]
+    policy_sha = proj["policy_sha256"]
+    source_id = proj["source_id"]
+    plugin_specs = proj["plugin_specs"]
+
+    binding = evidence.verify_run_ticket(
+        work_root, key, expected_source_sha256=source_id, expected_policy_sha256=policy_sha
+    )
+    destination = work_root / "replay.json"
+    if destination.exists():
+        raise ValueError("replay evidence already published, use a new run directory")
+
+    journeys, vectors, extra_unresolved = flows.replay_plan(config, include_configured=include_configured)
+    if not journeys and not vectors and not extra_unresolved:
+        raise ValueError("configure [replay], [vectors], or [flows] before collecting replay evidence")
+
+    cli_bin, _ = _resolve_cli_binary(config, target_root=target_root, work_root=work_root, for_discover=False)
+    if cli_bin is None and (work_root / "runtime" / "service").exists():
+        cli_bin = work_root / "runtime" / "service"
+
+    scope = [binding["run_id"], binding["policy_sha256"]]
+    if "replay" in plugin_specs:
+        p_spec = plugin_specs["replay"]
+        issuer = plugin.identity("replay", p_spec)
+        replay.begin_attempt(work_root, binding)
+        body = plugin.collect(
+            p_spec,
+            issuer,
+            binding,
+            scope,
+            proj["files"],
+            policy_root=policy_root,
+        )
+        facts, closed, unresolved = body["facts"], body["closed"], body["unresolved"]
+    else:
+        issuer = replay.ISSUER
+        if use_serve:
+            if "runtime" not in config:
+                raise ValueError("replay --serve requires [runtime] configuration")
+            expected_rt_sha = binding.get("runtime_binary_sha256")
+            if not expected_rt_sha:
+                raise ValueError("discover must build or bind [runtime] before replay --serve")
+            rt_bin = work_root / "runtime" / "service"
+            with commands.ManagedService(
+                config["runtime"],
+                target_root=target_root,
+                fixture_root=fixture_root,
+                binary_path=rt_bin,
+                expected_binary_sha256=expected_rt_sha,
+                launcher=proj["launcher"],
+            ) as (scheme, host, port, _, _):
+                collected = replay.collect(
+                    journeys,
+                    target=(scheme, host, port),
+                    base=fixture_root,
+                    binding=binding,
+                    vectors=vectors,
+                    work=work_root,
+                    cli_binary=cli_bin,
+                    launcher=proj["launcher"],
+                    extra_unresolved=extra_unresolved,
+                )
+        else:
+            collected = replay.collect(
+                journeys,
+                target=proj["expected_origin"],
+                base=fixture_root,
+                binding=binding,
+                vectors=vectors,
+                work=work_root,
+                cli_binary=cli_bin,
+                launcher=proj["launcher"],
+                extra_unresolved=extra_unresolved,
+            )
+        facts, closed, unresolved = collected["facts"], collected["closed"], collected["unresolved"]
+
+    evidence.validate_rows("replay", facts, closed, unresolved)
+    evidence.verify_snapshot(target_root, proj["patterns"], source_id, proj["required_files"])
+    if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
+        raise ValueError("policy changed during the request")
+
+    envelope = evidence.seal(
+        key,
+        issuer,
+        binding,
+        artifact_sha256=None,
+        facts=facts,
+        closed=closed,
+        unresolved=unresolved,
+    )
+    configured_replay = replay.configured_policy(journeys, vectors)
+    with Worker() as worker:
+        report = worker.judge_role(
+            DEFAULT_BUDGET,
+            "replay",
+            scope,
+            evidence.worker_envelope(envelope),
+            configured_replay,
+        )
+    evidence.write_canonical(destination, envelope, durable=True)
+    result = {**report, "binding": binding}
+    return result, int(report["verdict"] != "pass")
+
+
+def _run_faults(args, proj, work_root, key):
+    config = proj["config"]
+    policy_root = proj["policy_root"]
+    target_root = proj["target_root"]
+    fixture_root = proj["fixture_root"]
+    policy_sha = proj["policy_sha256"]
+    source_id = proj["source_id"]
+    plugin_specs = proj["plugin_specs"]
+
+    if "faults" not in config:
+        raise ValueError("configure [faults] before running faults qualification")
+
+    binding = evidence.verify_run_ticket(
+        work_root, key, expected_source_sha256=source_id, expected_policy_sha256=policy_sha
+    )
+    destination = work_root / "faults.json"
+    if destination.exists():
+        raise ValueError("faults evidence already published, use a new run directory")
+
+    scope = [binding["run_id"], binding["policy_sha256"]]
+    if "faults" in plugin_specs:
+        p_spec = plugin_specs["faults"]
+        issuer = plugin.identity("faults", p_spec)
+        body = plugin.collect(
+            p_spec,
+            issuer,
+            binding,
+            scope,
+            proj["files"],
+            policy_root=policy_root,
+        )
+        facts, closed, unresolved = body["facts"], body["closed"], body["unresolved"]
+    else:
+        issuer = faults.ISSUER
+        if args.serve:
+            if "runtime" not in config:
+                raise ValueError("faults --serve requires [runtime] configuration")
+            expected_rt_sha = binding.get("runtime_binary_sha256")
+            if not expected_rt_sha:
+                raise ValueError("discover must build or bind [runtime] before faults --serve")
+            rt_bin = work_root / "runtime" / "service"
+            with commands.ManagedService(
+                config["runtime"],
+                target_root=target_root,
+                fixture_root=fixture_root,
+                binary_path=rt_bin,
+                expected_binary_sha256=expected_rt_sha,
+                launcher=proj["launcher"],
+            ) as (scheme, host, port, _, _):
+                collected = faults.collect(config["faults"], (scheme, host, port), fixture_root, binding)
+        else:
+            if proj["expected_origin"] is None:
+                raise ValueError("faults requires --serve or [observe].origin")
+            collected = faults.collect(config["faults"], proj["expected_origin"], fixture_root, binding)
+        facts, closed, unresolved = collected["facts"], collected["closed"], collected["unresolved"]
+
+    evidence.validate_rows("faults", facts, closed, unresolved)
+    evidence.verify_snapshot(target_root, proj["patterns"], source_id, proj["required_files"])
+    if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
+        raise ValueError("policy changed during the request")
+
+    envelope = evidence.seal(
+        key,
+        issuer,
+        binding,
+        artifact_sha256=None,
+        facts=facts,
+        closed=closed,
+        unresolved=unresolved,
+    )
+    fault_policy = faults.policy(config["faults"])
+    with Worker() as worker:
+        report = worker.judge_role(
+            DEFAULT_BUDGET,
+            "faults",
+            scope,
+            evidence.worker_envelope(envelope),
+            fault_policy,
+        )
+    evidence.write_canonical(destination, envelope, durable=True)
+    result = {**report, "binding": binding}
+    return result, int(report["verdict"] != "pass")
+
+
+def _parse_explain_query(target_arg, affected_by):
+    if affected_by is not None:
+        if target_arg is not None:
+            raise ValueError("explain accepts either TARGET or --affected-by, not both")
+        if not isinstance(affected_by, str) or not affected_by or any(c in affected_by for c in "\r\n\0"):
+            raise ValueError("invalid --affected-by argument")
+        return ["affected-by", affected_by]
+    if target_arg is None:
+        return None
+    for prefix in ("journey", "vector", "outcome", "claim", "fault"):
+        tag = f"{prefix}:"
+        if target_arg.startswith(tag):
+            ident = target_arg[len(tag):]
+            if not ident or any(c in ident for c in "\r\n\0"):
+                raise ValueError(f"invalid {prefix} identifier")
+            return [prefix, ident]
+    parsed = surfaces.parse_surface(target_arg, template=True)
+    return ["surface", parsed]
+
+
+def _redact_surface(surface, inventory):
+    if surface[0] == "branch":
+        return ["branch", _redact_surface(surface[1], inventory), surface[2]]
+    tag, name, detail = surface
+    if tag not in {"http", "cli"}:
+        return surface
+
+    wildcard = "{param}" if tag == "http" else "<param>"
+    parts = detail.split("/") if tag == "http" else detail
+    matches = []
+    for known in inventory:
+        if known[:2] != [tag, name]:
+            continue
+        pattern = known[2].split("/") if tag == "http" else known[2]
+        if len(pattern) == len(parts) and all(
+            p == value or (p == wildcard and value)
+            for p, value in zip(pattern, parts)
         ):
-            raise ValueError("outcomes.required must map outcome names to nonempty test lists")
-    checks = {}
-    if outcome_spec is not None:
-        checks["outcomes"] = (
-            outcomes.ISSUER, outcomes.RELATION, outcomes.PREDICATE,
-            outcomes.judge, outcome_spec,
-            lambda: outcomes.collect(outcome_spec, args.config.resolve().parent, binding),
-        )
-    if "replay" in config:
-        replay_cases = replay.cases(config["replay"])
-        checks["replay"] = (
-            replay.ISSUER, replay.RELATION, replay.PREDICATE,
-            replay.judge, replay_cases,
-            lambda: replay.collect(replay_cases, expected_origin, args.config.resolve().parent, binding),
-        )
-    if args.command in {"outcomes", "replay"}:
-        name = args.command
-        if name not in checks:
-            raise ValueError(f"configure {name} before collecting evidence")
-        issuer, relation, predicate, judge, spec, collect = checks[name]
-        destination = work / f"{name}.json"
-        if destination.exists():
-            raise ValueError(f"{name} evidence already published, use a new run directory")
-        attempt = work / "replay-attempt.json"
-        if name == "replay" and attempt.exists():
-            raise ValueError("previous replay did not publish evidence; reset the fixture and use a new run directory")
-        verify_inputs()
-        if name == "replay":
-            write(attempt, {"run_id": binding["run_id"]}, durable=True)
-        collected = collect()
-        facts = collected["facts"]
-        closed = collected["closed"]
-        unresolved = collected["unresolved"]
-        evidence.validate_rows(name, facts, closed, unresolved)
-        expected_closed = [{
-            "rel": relation,
-            "scope_args": [binding["run_id"], binding["policy_sha256"]],
-            "predicate": predicate,
-        }]
-        if closed and closed != expected_closed:
-            raise ValueError("producer asserted unauthorized completeness")
-        verify_inputs()
-        envelope = evidence.seal(
-            key, issuer, binding, artifact_sha256=collected["artifact_sha256"],
-            facts=facts, closed=closed, unresolved=unresolved,
-        )
-        report = judge(spec, envelope)
-        result = {**report, "binding": binding}
-        evidence.canonical(result)
-        write(destination, envelope, durable=name == "replay")
-        return result, int(report["verdict"] != "pass")
+            matches.append(pattern)
+    if matches:
+        # Any matching template can mark a position as sensitive.
+        masked = [wildcard if wildcard in column else column[0] for column in zip(*matches)]
+        return [tag, name, "/".join(masked) if tag == "http" else masked]
+    if tag == "http":
+        return [tag, name, "/" + wildcard]
+    return [tag, ["[REDACTED]"], []]
 
-    scip_spec = config.get("scip")
-    scip_report = None
-    handler_resolution = {}
-    admitted = []
+
+def _redact_report(report, envelopes):
+    """Project holdout diagnostics onto classifications and inventory surface shapes."""
+    inventory = [
+        surfaces.shape(row["args"][0])
+        for role, relation in (("static", "static_surface"), ("contract", "declared_surface"))
+        if envelopes[role] is not None
+        for row in envelopes[role]["facts"]
+        if row["rel"] == relation
+    ]
+
+    def project(row, *fields):
+        return {field: row[field] for field in fields if field in row}
+
+    def finding(row, *fields):
+        out = project(row, "verdict", "failure_kind", *fields)
+        if "surface_tuple" in row:
+            surface = row["surface_tuple"]
+            shape = _redact_surface(surface, inventory) if surface is not None else None
+            out["surface_tuple"] = shape
+            out["surface"] = surfaces.format_surface(shape) if shape is not None else None
+        return out
+
+    def replay_case(row, *fields):
+        out = finding(row, *fields)
+        checks = row.get("checks")
+        out["checks"] = None if checks is None else {
+            "items": [project(item, "field", "match", "phase") for item in checks.get("items", [])]
+        }
+        return out
+
+    out = project(report, "verdict", "completeness")
+    out["findings"] = [
+        finding(row, "cell", "statuses", "static_complete", "runtime_complete", "declared_complete")
+        for row in report["findings"]
+    ]
+    for section, fields in (
+        ("branches", ("branch_id", "kind", "status")),
+        ("graph", ("rule", "reachability_closed")),
+        ("claims", ("claim_id", "tier", "waived")),
+    ):
+        out[section] = [finding(row, *fields) for row in report[section]]
+
+    for section, rows, identity in (
+        ("outcomes", "groups", "name"),
+        ("faults", "schedules", "schedule_id"),
+    ):
+        group = report[section]
+        out[section] = None if group is None else {
+            **project(group, "verdict", "complete"),
+            rows: [finding(row, identity) for row in group[rows]],
+        }
+
+    replay_report = report["replay"]
+    out["replay"] = None if replay_report is None else {
+        **project(replay_report, "verdict", "complete"),
+        "journeys": [
+            {
+                **finding(row, "journey"),
+                "steps": [replay_case(step, "step", "outcome_tag") for step in row["steps"]],
+            }
+            for row in replay_report["journeys"]
+        ],
+        "vectors": [replay_case(row, "vector") for row in replay_report["vectors"]],
+    }
+
+    differential = report["differential"]
+    out["differential"] = None if differential is None else {
+        "verdict": differential["verdict"],
+        **{
+            section: [finding(row, *fields) for row in differential[section]]
+            for section, fields in (
+                ("surfaces", ()), ("journeys", ("journey",)), ("vectors", ("vector",)),
+                ("branches", ()), ("store_ops", ("op",)),
+            )
+        },
+    }
+    out["unresolved"] = sorted({kind for kind, _, _ in report["unresolved"]})
+    for section in ("obsolete_exemptions", "obsolete_overrides", "obsolete_waivers"):
+        out[section] = len(report[section])
+    return out
+
+
+def _run_judge(args, proj, work_root, key):
+    config = proj["config"]
+    policy_root = proj["policy_root"]
+    target_root = proj["target_root"]
+    policy_sha = proj["policy_sha256"]
+    source_id = proj["source_id"]
+    plugin_specs = proj["plugin_specs"]
+
+    binding = evidence.verify_run_ticket(
+        work_root, key, expected_source_sha256=source_id, expected_policy_sha256=policy_sha
+    )
+
+    issuers = _build_issuers(
+        plugin_specs,
+        has_openapi=(proj["openapi"] is not None),
+        has_openspec=(proj["openspec"] is not None),
+    )
+
+    required_on_disk = {"static", "observe"}
+    if "contract" in config:
+        required_on_disk.add("contract")
+
+    loaded_envelopes = {}
     evidence_used = {}
-    for role, issuer in issuers.items():
-        envelope = evidence.verify((work / f"{role}.json").read_bytes(), key, [issuer], binding)
+    for role in evidence.ROLES:
+        env_path = work_root / f"{role}.json"
+        if not env_path.exists():
+            if role in required_on_disk:
+                raise FileNotFoundError(f"missing required evidence file: {env_path}")
+            loaded_envelopes[role] = None
+            continue
+        raw = evidence._read_regular_nofollow(env_path)
+        envelope = evidence.verify(raw, key, issuers[role], binding)
         evidence.validate_rows(role, envelope["facts"], envelope["closed"], envelope["unresolved"])
-        admitted.append(worker_evidence(envelope))
+        loaded_envelopes[role] = envelope
         evidence_used[role] = {
             "producer": envelope["producer"],
             "artifact_sha256": envelope["artifact_sha256"],
@@ -331,129 +1139,215 @@ def run_locked(args):
         }
         if not envelope["closed"]:
             evidence_used[role]["gap"] = "no scoped completeness witness"
-        if role == "static" and scip_spec is not None:
-            locations = {}
-            producers.discover(files, adapters, locations)
-            scip_report, handler_resolution = scip.resolve(
-                scip_spec, args.config.parent, source_id, files, locations,
-                [row["args"] for row in envelope["facts"]],
-            )
-    scip_result = None
-    if scip_report is not None:
-        gaps = [
-            {"surface": f"{method} {path}", **row}
-            for (method, path), rows in handler_resolution.items()
-            for row in rows if "unresolved" in row
-        ]
-        scip_result = {**scip_report, "unresolved": gaps}
-    env_report = None
-    if recovery:
-        env_report = environment.recover(recovery, files)
-    aux_reports = {}
-    for name, (issuer, relation, predicate, judge, spec, _) in checks.items():
-        envelope = None
-        destination = work / f"{name}.json"
-        if destination.exists():
-            envelope = evidence.verify(destination.read_bytes(), key, [issuer], binding)
-            evidence.validate_rows(name, envelope["facts"], envelope["closed"], envelope["unresolved"])
-            expected_closed = [{
-                "rel": relation,
-                "scope_args": [binding["run_id"], binding["policy_sha256"]],
-                "predicate": predicate,
-            }]
-            if envelope["closed"] and envelope["closed"] != expected_closed:
-                raise ValueError(f"{name} completeness witness scope mismatch")
-        aux_reports[name] = judge(spec, envelope)
-    targets = [surface(*row.split(" ", 1), template=True) for row in config.get("targets", [])]
-    exemptions = [
-        [surface(*row["surface"].split(" ", 1), template=True), row["cell"], row["reason"]]
-        for row in config.get("exemptions", [])
-    ]
-    if len({(tuple(shape(target)), cell) for target, cell, _ in exemptions}) != len(exemptions):
-        raise ValueError("duplicate exemption")
-    for _, cell, reason in exemptions:
-        if cell not in {"static_only", "runtime_only", "neither"} or not isinstance(reason, str) or not reason.strip():
-            raise ValueError("exemptions require a gap cell and reason")
-    if openapi is None:
-        request = ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions]
-    else:
-        request = ["judge-parity", 100_000, [static_scope, runtime_scope, contract_scope],
-                   *admitted, targets, contract.exemptions(config["contract"])]
-    with Worker() as worker:
-        verdict, findings, obsolete, blind = worker.request(request)
-    if openapi is not None:
-        findings = [contract.finding(row) for row in findings]
-    else:
-        findings = [
-            {"surface": f"{method} {path}", "cell": cell, "static_support": static,
-             "runtime_support": runtime, "static_complete": sc, "runtime_complete": rc,
-             "exemption": exemption}
-            for (method, path), cell, static, runtime, sc, rc, exemption in findings
-        ]
-    if args.command == "explain" and args.surface is not None:
-        requested = shape(surface(*args.surface.split(" ", 1), template=True))
-        findings = [
-            finding for finding in findings
-            if shape(finding["surface"].split(" ", 1)) == requested
-        ]
-    aux_passed = (
-        (scip_result is None or not scip_result["unresolved"])
-        and (env_report is None or env_report["verdict"] == "pass")
-        and all(r["verdict"] == "pass" for r in aux_reports.values())
+
+    scopes = porting.judgment_scopes(
+        config, binding, work_root, key, loaded_envelopes,
+        scip_snapshot=(target_root, proj["files"]),
     )
+    outcomes_req = outcomes.required_policy(config)
+    configured_replay = flows.replay_policy(config)
+    fault_policy = faults.policy(config.get("faults"))
+    worker_envelopes = [evidence.worker_envelope(loaded_envelopes[role]) for role in evidence.ROLES]
+
+    three_way = bool(scopes[2])
+    targets = [surfaces.parse_surface(t, template=True) for t in config.get("targets", [])]
+    exemptions = contract.reconciliation_exemptions(config, three_way=three_way)
+    graph_spec = scip.graph_policy(config)
+    expectations_doc = porting.load_expectations(policy_root, config.get("expectations"))
+    overrides = porting.parse_overrides(config.get("expectations"))
+
+    effective_profile = getattr(args, "sub_profile", None) or args.profile or binding.get("profile")
+    features_spec = features.build_spec(config.get("features"), profile=effective_profile)
+    claims_spec = claims.load_claims(policy_root, config)
+
+    policy_tuple = [
+        targets,
+        exemptions,
+        graph_spec,
+        porting.to_worker_expectations(expectations_doc),
+        overrides,
+        features_spec,
+        claims_spec,
+        outcomes_req,
+        configured_replay,
+        fault_policy,
+    ]
+
+    query = None
+    if args.command == "explain":
+        query = _parse_explain_query(args.surface, args.affected_by)
+    elif args.command in {"check", "gate"} and args.changed:
+        query = ["changed", [evidence.source_file(f) for f in args.changed]]
+
+    with Worker() as worker:
+        report = worker.judge_v2(DEFAULT_BUDGET, scopes, worker_envelopes, policy_tuple, query)
+
+    if (
+        args.command == "explain"
+        and query is not None
+        and query[0] == "surface"
+        and not report.get("findings")
+        and not report.get("branches")
+        and not report.get("graph")
+    ):
+        raise ValueError("surface is outside the judgment universe")
+
+    evidence.verify_snapshot(target_root, proj["patterns"], source_id, proj["required_files"])
+    if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
+        raise ValueError("policy changed during the request")
+
     result = {
-        "verdict": "pass" if verdict == "pass" and aux_passed else "fail",
+        **report,
         "binding": binding,
         "coverage_evidence": evidence_used,
-        "findings": findings,
-        "obsolete_exemptions": obsolete,
-        "unresolved": blind,
     }
-    if scip_result is not None:
-        result["scip"] = scip_result
-        for finding in result["findings"]:
-            method, path = finding["surface"].split(" ", 1)
-            if openapi is None:
-                finding["handler_resolution"] = handler_resolution.get((method, path), [])
-            else:
-                finding["handler_resolution"] = [
-                    row for spelling in sorted({tuple(row[0]) for row in finding["discovered"]["support"]})
-                    for row in handler_resolution.get(spelling, [])
-                ]
-    if env_report is not None:
-        result["environment"] = env_report
-        for finding in findings:
-            support = (finding["static_support"] if openapi is None else finding["discovered"]["support"])
-            handlers = {(handler, file) for _, handler, file, _ in support}
-            finding["environment"] = [
-                row for row in env_report["findings"] if (row["caller"], row["file"]) in handlers
-            ]
-    result.update(aux_reports)
-    if args.command == "explain" and args.surface is not None and not result["findings"]:
-        raise ValueError("surface is outside the judgment universe")
-    verify_inputs()
-    return result, int(args.command == "gate" and result["verdict"] != "pass")
+    if args.command == "gate" and args.redact:
+        result = _redact_report(report, loaded_envelopes)
+
+    status = int(args.command == "gate" and report["verdict"] != "pass")
+    return result, status
+
+
+def run(args):
+    if args.command == "diff":
+        result = porting.diff(args.incumbent, args.candidate, config_path=args.config)
+        return result, 0
+
+    config_path = args.config if args.config is not None else Path("capcov.toml")
+    effective_profile = getattr(args, "sub_profile", None) or args.profile
+
+    if args.command == "flows" and not args.execute:
+        _, _, _, config = _load_config(config_path)
+        if "flows" not in config:
+            raise ValueError("configure [flows] before planning EFSM journeys")
+        plan_result = flows.plan(config["flows"])
+        if args.out is not None:
+            out_path = Path(args.out)
+            evidence._check_not_symlink(out_path, "flows output path")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            evidence.write_canonical(out_path, plan_result, durable=True)
+        return plan_result, 0
+
+    if args.command == "record":
+        expectations = porting.record(
+            args.work,
+            args.out,
+            config_path=config_path,
+            target_root=args.target,
+            fixture_root=args.fixture_root,
+            profile=effective_profile,
+        )
+        return expectations, 0
+
+    proj = _project(
+        config_path,
+        target_dir=args.target,
+        fixture_root=args.fixture_root,
+        profile=effective_profile,
+    )
+    create_work = args.command == "discover"
+    with evidence.lock_work(args.work, create=create_work) as work_root:
+        key = evidence.local_key(work_root / "key", create=create_work)
+        if args.command == "discover":
+            return _run_discover(proj, work_root, key)
+        if args.command == "observe":
+            return _run_observe(args, proj, work_root, key)
+        if args.command == "outcomes":
+            return _run_outcomes(proj, work_root, key)
+        if args.command == "replay":
+            return _execute_replay(proj, work_root, key, use_serve=args.serve, include_configured=True)
+        if args.command == "flows":
+            if "flows" not in proj["config"]:
+                raise ValueError("configure [flows] before executing EFSM journeys")
+            plan_result = flows.plan(proj["config"]["flows"])
+            if args.out is not None:
+                out_path = Path(args.out)
+                evidence._check_not_symlink(out_path, "flows output path")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                evidence.write_canonical(out_path, plan_result, durable=True)
+            return _execute_replay(proj, work_root, key, use_serve=args.serve, include_configured=False)
+        if args.command == "faults":
+            return _run_faults(args, proj, work_root, key)
+        return _run_judge(args, proj, work_root, key)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="capcov")
+    parser.add_argument("--version", action="version", version=f"capcov {__version__}")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--target", type=Path, default=None)
+    parser.add_argument("--fixture-root", type=Path, default=None)
+    parser.add_argument("--work", type=Path, default=Path(".capcov"))
+    parser.add_argument("--profile", default=None)
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("discover")
+
+    observe_p = subparsers.add_parser("observe")
+    observe_p.add_argument("--har", type=Path)
+    observe_p.add_argument("--cli", type=Path)
+    observe_p.add_argument("--rpc", type=Path)
+    observe_p.add_argument("--branch-trace", type=Path)
+    observe_p.add_argument("--serve", action="store_true")
+    observe_p.add_argument("--capture", nargs=argparse.REMAINDER)
+
+    subparsers.add_parser("outcomes")
+
+    replay_p = subparsers.add_parser("replay")
+    replay_p.add_argument("--serve", action="store_true")
+
+    flows_p = subparsers.add_parser("flows")
+    flows_p.add_argument("--out", type=Path)
+    flows_p.add_argument("--execute", action="store_true")
+    flows_p.add_argument("--serve", action="store_true")
+
+    faults_p = subparsers.add_parser("faults")
+    faults_p.add_argument("--serve", action="store_true")
+
+    record_p = subparsers.add_parser("record")
+    record_p.add_argument("--out", type=Path, required=True)
+
+    diff_p = subparsers.add_parser("diff")
+    diff_p.add_argument("incumbent", type=Path)
+    diff_p.add_argument("candidate", type=Path)
+
+    check_p = subparsers.add_parser("check")
+    check_p.add_argument("--changed", nargs="+", default=None)
+    check_p.add_argument("--profile", dest="sub_profile", default=None)
+
+    explain_p = subparsers.add_parser("explain")
+    explain_p.add_argument("surface", nargs="?")
+    explain_p.add_argument("--affected-by", default=None)
+    explain_p.add_argument("--profile", dest="sub_profile", default=None)
+
+    gate_p = subparsers.add_parser("gate")
+    gate_p.add_argument("--redact", action="store_true")
+    gate_p.add_argument("--changed", nargs="+", default=None)
+    gate_p.add_argument("--profile", dest="sub_profile", default=None)
+
+    return parser
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="capcov")
-    parser.add_argument("--version", action="version", version="capcov 0.1.0")
-    parser.add_argument("--config", type=Path, default=Path("capcov.toml"))
-    parser.add_argument("--work", type=Path, default=Path(".capcov"))
-    commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("discover", "check", "gate", "outcomes", "replay"):
-        commands.add_parser(command)
-    observe = commands.add_parser("observe")
-    observe.add_argument("--har", type=Path)
-    observe.add_argument("--capture", nargs=argparse.REMAINDER)
-    commands.add_parser("explain").add_argument("surface", nargs="?")
+    parser = build_parser()
     args = parser.parse_args()
     try:
         result, status = run(args)
         sys.stdout.buffer.write(evidence.canonical(result) + b"\n")
         return status
-    except (OSError, ValueError, TypeError, KeyError, WorkerFailure, subprocess.SubprocessError) as exc:
-        sys.stderr.buffer.write(evidence.canonical({"operational_failure": str(exc)}) + b"\n")
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        TimeoutError,
+        WorkerFailure,
+        subprocess.SubprocessError,
+    ) as exc:
+        message = "gate-operational-failure" if args.command == "gate" and args.redact else str(exc)
+        sys.stderr.buffer.write(evidence.canonical({"operational_failure": message}) + b"\n")
         return 2
 
 

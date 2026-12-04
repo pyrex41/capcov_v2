@@ -188,9 +188,34 @@ def _unstable_config(variable, bindings, loads, owners):
     )
 
 
-def recover(configured, files):
+def _extract_facts_and_unresolved(findings):
+    facts = []
+    unresolved = []
+    for finding in findings:
+        filename = finding["file"]
+        caller = finding["caller"]
+        if "unresolved" not in finding:
+            call = finding["calls"][0]
+            caller_sym = f"local:{filename}:{caller}"
+            target_sym = f"local:{filename}:{call['target']['name']}"
+            line = call["source"]["line"]
+            facts.append({
+                "rel": "call_edge",
+                "args": [caller_sym, target_sym, "config-recovered", filename, line],
+            })
+        else:
+            detail = finding["unresolved"]
+            if finding.get("calls"):
+                first_call = finding["calls"][0]
+                line = first_call["source"]["line"]
+                reason = first_call.get("unresolved", detail)
+                detail = f"{caller}@L{line}: {reason}"
+            else:
+                detail = f"{caller}: {detail}"
+            unresolved.append(["env-recovery-unresolved", filename, detail])
+    return facts, unresolved
+
+
+def collect(configured, files):
     findings = [_resolve(entry, files) for entry in configured]
-    return {
-        "verdict": "fail" if any("unresolved" in finding for finding in findings) else "pass",
-        "findings": findings,
-    }
+    return _extract_facts_and_unresolved(findings)

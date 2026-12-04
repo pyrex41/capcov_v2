@@ -1,1572 +1,1005 @@
+"""End-to-end integration tests for CapCov v2 (capcov-evidence/v2) across Phases 1-7."""
+
 from contextlib import closing
-import fcntl
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import re
 from pathlib import Path
+import re
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+import threading
 import unittest
+from unittest.mock import patch
 
 from capcov import evidence
-from capcov.worker import Worker, WorkerFailure
 
 HERE = Path(__file__).resolve().parents[1]
 EXAMPLE = HERE / "examples/go-har"
 
 
-class Pipeline(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.example = Path(temp.name) / "example"
-        shutil.copytree(EXAMPLE, self.example, copy_function=shutil.copyfile)
-        for directory in [self.example, *self.example.rglob("*/")]:
-            directory.chmod(0o700)
-        self.work = Path(temp.name) / "run"
-        self.config = self.example / "capcov.toml"
-        self.har = self.example / "e2e/run.har"
+def _cli(config, work, *args, target=None, fixture_root=None, profile=None, status=0, cwd=HERE):
+    cmd = [sys.executable, "-m", "capcov"]
+    if config is not None:
+        cmd.extend(["--config", str(config)])
+    if target is not None:
+        cmd.extend(["--target", str(target)])
+    if fixture_root is not None:
+        cmd.extend(["--fixture-root", str(fixture_root)])
+    if work is not None:
+        cmd.extend(["--work", str(work)])
+    if profile is not None:
+        cmd.extend(["--profile", profile])
+    cmd.extend(str(a) for a in args)
+    proc = subprocess.run(cmd, capture_output=True, cwd=cwd)
+    assert proc.returncode == status, (
+        f"command {cmd!r} exited {proc.returncode} (expected {status})\n"
+        f"stdout: {proc.stdout.decode(errors='replace')}\n"
+        f"stderr: {proc.stderr.decode(errors='replace')}"
+    )
+    stream = proc.stderr if status == 2 else proc.stdout
+    return json.loads(stream.decode("utf-8").splitlines()[-1])
 
-    def cli(self, *command, status=0, work=None):
-        run = subprocess.run(
-            [sys.executable, "-m", "capcov", "--config", str(self.config),
-             "--work", str(work or self.work), *map(str, command)],
-            capture_output=True, cwd=HERE,
-        )
-        self.assertEqual(run.returncode, status, run.stderr.decode())
-        return json.loads(run.stderr.splitlines()[-1] if status == 2 else run.stdout)
 
-    def prepare(self, *, work=None):
-        self.cli("discover", work=work)
-        self.cli("observe", "--har", self.har, work=work)
+def _go_adapter_toml(extra=""):
+    return (
+        '[[adapters]]\n'
+        'name = "treesitter-routes"\n'
+        'language = "go"\n'
+        'globs = ["*.go", "go.mod"]\n'
+        'query = """\n'
+        '(call_expression\n'
+        '  function: (identifier) @fn (#eq? @fn "route")\n'
+        '  arguments: (argument_list (interpreted_string_literal) @path . (identifier) @handler))\n'
+        '"""\n'
+        f"{extra}\n"
+    )
 
-    def rewrite_har(self, entries):
-        old = self.har.read_bytes()
-        new = evidence.canonical({"log": {"entries": entries}})
-        self.har.write_bytes(new)
-        self.config.write_text(self.config.read_text().replace(
-            hashlib.sha256(old).hexdigest(), hashlib.sha256(new).hexdigest()))
 
-    @staticmethod
-    def request(method, path):
-        return {"request": {"method": method, "url": "http://127.0.0.1:18431" + path},
-                "response": {"status": 200}}
+class Phase1HoldoutAndPolymorphicTests(unittest.TestCase):
+    def test_readonly_policy_root_three_root_confinement_serve_and_redact_zero_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy_root = root / "policy"
+            target_root = root / "target"
+            fixture_root = root / "fixtures"
+            work_dir = root / "work"
+            policy_root.mkdir()
+            target_root.mkdir()
+            fixture_root.mkdir()
 
-    def add_policy(self, text):
-        with self.config.open("a") as config:
-            config.write(text)
-
-    def bind_sources(self, *files, patterns=("*.go", "go.mod")):
-        snapshot, _ = evidence.snapshot(self.example, patterns, files)
-        self.config.write_text(re.sub(
-            r'recorded_source_sha256 = "[^"]+"', f'recorded_source_sha256 = "{snapshot}"',
-            self.config.read_text(),
-        ))
-
-    def openapi(self, paths):
-        name = "api.json"
-        (self.example / name).write_bytes(evidence.canonical({"openapi": "3.1.0", "paths": paths}))
-        self.add_policy('\n[contract.openapi]\ndocument = "api.json"\nprefix = "/notes"\n')
-        self.bind_sources(name)
-        return self.example / name
-
-    def test_openapi_parity_and_explain_both_spellings(self):
-        document = self.openapi({
-            "/": {"get": {}, "post": {}},
-            "/{note_id}/archive": {"post": {"responses": {"200": {"$ref": "#/components/responses/OK"}}}},
-        })
-        go = self.example / "main.go"
-        go.write_text(go.read_text().replace('"/notes"', '"/notes/"').replace(' /notes"', ' /notes/"'))
-        self.bind_sources(document.name)
-        self.rewrite_har([self.request("GET", "/notes/"), self.request("POST", "/notes/"),
-                          self.request("POST", "/notes/12/archive")])
-        self.prepare()
-        report = self.cli("gate")
-        witness, = report["coverage_evidence"]["contract"]["completeness_witnesses"]
-        self.assertEqual(witness["scope_args"], [
-            report["binding"]["source_sha256"], report["binding"]["policy_sha256"],
-        ])
-        left = self.cli("explain", "POST /notes/{note_id}/archive")
-        right = self.cli("explain", "POST /notes/{id}/archive")
-        self.assertEqual(left, right)
-        row, = left["findings"]
-        self.assertEqual(row["surface"], "POST /notes/{param}/archive")
-        self.assertEqual(row["declared"]["support"][0], [
-            ["POST", "/notes/{note_id}/archive"], "api.json", "/paths/~1{note_id}~1archive/post",
-        ])
-        self.assertEqual(row["discovered"]["support"][0][0][1], "/notes/{id}/archive")
-        document.write_bytes(document.read_bytes() + b"\n")
-        self.assertIn("snapshot", self.cli("gate", status=2)["operational_failure"])
-
-    def test_openapi_missing_dimensions_and_exact_exemptions(self):
-        self.config.write_text('targets = ["GET /notes/future"]\n' + self.config.read_text())
-        self.openapi({"/{note}/show": {"get": {}}, "/{id}/archive": {"post": {}}})
-        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
-                          self.request("GET", "/notes/42/show")])
-        self.prepare()
-        findings = {row["surface"]: row for row in self.cli("gate", status=1)["findings"]}
-        expected = {
-            "GET /notes": ["absent", "present", "present"],
-            "POST /notes": ["absent", "present", "present"],
-            "GET /notes/{param}/show": ["present", "absent", "present"],
-            "POST /notes/{param}/archive": ["present", "present", "absent"],
-            "GET /notes/future": ["absent"] * 3,
-        }
-        for name, statuses in expected.items():
-            self.assertEqual([findings[name][field]["status"]
-                              for field in ("declared", "discovered", "exercised")], statuses)
-            self.add_policy(f'''
-[[contract.exemptions]]
-surface = {json.dumps(name)}
-declared = {json.dumps(statuses[0])}
-discovered = {json.dumps(statuses[1])}
-exercised = {json.dumps(statuses[2])}
-reason = "Fixture parity gap"
-''')
-        other = self.work.with_name("exempt")
-        self.prepare(work=other)
-        self.cli("gate", work=other)
-        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
-                          self.request("GET", "/notes/42/show"), self.request("POST", "/notes/42/archive")])
-        other = self.work.with_name("obsolete")
-        self.prepare(work=other)
-        report = self.cli("gate", work=other, status=1)
-        self.assertEqual(report["obsolete_exemptions"][0][0], ["POST", "/notes/{param}/archive"])
-
-    def test_openapi_literal_priority_and_ambiguity(self):
-        self.openapi({
-            "/{id}/active": {"get": {}}, "/latest/{state}": {"get": {}}, "/latest/active": {"get": {}},
-        })
-        self.rewrite_har([self.request("GET", "/notes/latest/active")])
-        self.prepare()
-        report = self.cli("gate", status=1)
-        self.assertEqual(report["unresolved"], [])
-        literal, = self.cli("explain", "GET /notes/latest/active")["findings"]
-        self.assertEqual(literal["exercised"]["status"], "present")
-        document = self.example / "api.json"
-        spec = evidence.parse(document.read_bytes())
-        del spec["paths"]["/latest/active"]
-        document.write_bytes(evidence.canonical(spec))
-        self.bind_sources(document.name)
-        other = self.work.with_name("ambiguous")
-        self.prepare(work=other)
-        report = self.cli("gate", work=other, status=1)
-        self.assertIn(["ambiguous-route-match", ["GET", "/notes/latest/active"]], report["unresolved"])
-        template, = self.cli("explain", "GET /notes/{id}/active", work=other)["findings"]
-        self.assertEqual(template["exercised"]["status"], "unknown")
-
-    def test_openapi_refs_syntax_empty_and_duplicate_shapes(self):
-        document = self.openapi({
-            "/{id}/archive": {"post": {}},
-            "/reference": {"$ref": "#/components/pathItems/ref"},
-            "/partial-{id}": {"get": {}},
-        })
-        self.prepare()
-        report = self.cli("gate", status=1)
-        self.assertEqual({row[0] for row in report["unresolved"]}, {
-            "unresolved-path-item-reference", "unsupported-openapi-route",
-        })
-        row, = self.cli("explain", "GET /notes")["findings"]
-        self.assertEqual(row["declared"]["status"], "unknown")
-
-        for name, paths, diagnostic in [
-            ("empty", {}, "empty-openapi-inventory"),
-            ("duplicate", {"/{id}": {"get": {}}, "/{alias}": {"get": {}}}, "duplicate OpenAPI"),
-            ("malformed", {"/broken": {"get": []}}, "invalid OpenAPI operation"),
-        ]:
-            with self.subTest(name=name):
-                document.write_bytes(evidence.canonical({"openapi": "3.0.3", "paths": paths}))
-                self.bind_sources(document.name)
-                other = self.work.with_name(name)
-                if name == "empty":
-                    self.prepare(work=other)
-                    self.assertIn(diagnostic, [row[0] for row in self.cli("gate", work=other, status=1)["unresolved"]])
-                else:
-                    self.assertIn(diagnostic, self.cli("discover", work=other, status=2)["operational_failure"])
-
-    def test_openapi_requires_migration_of_two_way_exemptions(self):
-        self.add_policy('''
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Old exemption"
-''')
-        self.openapi({"/": {"get": {}}})
-        self.assertIn("migrate two-way exemptions", self.cli("discover", status=2)["operational_failure"])
-
-    def test_sqlite_archive_replay(self):
-        database = self.example / "notes.sqlite3"
-        db_uri = database.as_uri()
-
-        class Archive(BaseHTTPRequestHandler):
-            update = True
-            requests = 0
-
-            def do_POST(self):
-                Archive.requests += 1
-                if self.update:
-                    with closing(sqlite3.connect(db_uri, uri=True)) as db, db:
-                        db.execute("UPDATE notes SET archived = 1 WHERE id = 1")
-                self.send_response(200)
-                self.end_headers()
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Archive)
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        port = str(server.server_port)
-        original = self.har.read_bytes()
-        updated = original.replace(b"18431", port.encode())
-        self.har.write_bytes(updated)
-        self.config.write_text(self.config.read_text().replace("18431", port).replace(
-            evidence.digest(original), evidence.digest(updated),
-        ))
-        self.add_policy('''
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Archive is independently exercised by replay."
-
-[replay.cases.archive]
-method = "POST"
-path = "/notes/1/archive"
-status = 200
-
-[[replay.cases.archive.sqlite]]
-database = "notes.sqlite3"
-table = "notes"
-key = { id = 1 }
-column = "archived"
-before = { value = 0 }
-after = { value = 1 }
-
-[[replay.cases.archive.sqlite]]
-database = "notes.sqlite3"
-table = "notes"
-key = { id = 99 }
-column = "archived"
-before = { absent = true }
-after = { absent = true }
-
-[[replay.cases.archive.sqlite]]
-database = "notes.sqlite3"
-table = "notes"
-key = { id = 1 }
-column = "annotation"
-before = { null = true }
-after = { null = true }
-''')
-        with closing(sqlite3.connect(database)) as db, db:
-            db.execute("CREATE TABLE notes (id INTEGER, archived INTEGER, annotation TEXT, private TEXT)")
-            db.execute("INSERT INTO notes VALUES (1, 0, NULL, 'unselected fixture data')")
-        self.prepare()
-        self.assertEqual(self.cli("replay")["verdict"], "pass")
-        attempt = evidence.parse((self.work / "replay-attempt.json").read_bytes())
-        self.assertEqual(attempt["run_id"], evidence.parse((self.work / "run.json").read_bytes())["binding"]["run_id"])
-        self.cli("gate")
-        self.assertNotIn(b"unselected fixture data", (self.work / "replay.json").read_bytes())
-
-        Archive.update = False
-        with closing(sqlite3.connect(database)) as db, db:
-            db.execute("UPDATE notes SET archived = 0")
-        other = self.work.with_name("regressed")
-        self.prepare(work=other)
-        self.cli("replay", work=other, status=1)
-        row, = self.cli("gate", work=other, status=1)["replay"]["findings"]
-        self.assertTrue(row["checks"][0]["match"])
-        self.assertFalse(row["checks"][2]["match"])
-        self.assertEqual(row["checks"][2]["observed"], {"value": 0})
-
-        for scenario, sql, observed in [
-            ("withheld", "UPDATE notes SET archived = 1", {"value": 1}),
-            ("duplicate", "INSERT INTO notes SELECT * FROM notes", {"unresolved": "SQLite lookup matched multiple rows"}),
-        ]:
-            with self.subTest(scenario=scenario):
-                with closing(sqlite3.connect(database)) as db, db:
-                    db.execute(sql)
-                other = self.work.with_name(scenario)
-                self.prepare(work=other)
-                row, = self.cli("replay", work=other, status=1)["findings"]
-                self.assertIn("withheld", row["reason"])
-                self.assertEqual(row["checks"][0]["observed"], observed)
-                self.assertTrue(all(check["phase"] == "before" for check in row["checks"]))
-        self.assertEqual(Archive.requests, 2)
-
-    def test_environment_recovery(self):
-        source = self.example / "routes.py"
-        settings = self.example / "settings.json"
-        program = '''def fast(): pass
-def slow(): pass
-REGISTRY = {"fast": fast, "slow": slow}
-
-def handle():
-    return REGISTRY[settings["mode"]]()
-
-def worker():
-    return REGISTRY[settings["mode"]]()
-
-register(get, "/env", handle)
-'''
-        source.write_text(program)
-        self.add_policy("""
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Unexercised archive"
-
-[[adapters]]
-name = "treesitter-routes"
-language = "python"
-globs = ["*.py"]
-suffixes = [".py"]
-query = '''
-(call
-  function: (identifier) @register
-  arguments: (argument_list (identifier) @method . (string) @path . (identifier) @handler)
-  (#eq? @register "register")) @route
-'''
-candidate_query = '''
-(call function: (identifier) @register (#eq? @register "register")) @route
-'''
-
-[[environment.python]]
-file = "routes.py"
-config = "settings.json"
-variable = "settings"
-caller = "handle"
-
-[[environment.python]]
-file = "routes.py"
-config = "settings.json"
-variable = "settings"
-caller = "worker"
-""")
-        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
-                          self.request("GET", "/env")])
-        for scenario, data, text, reason in [
-            ("fast", {"mode": "fast"}, program, None),
-            ("slow", {"mode": "slow"}, program, None),
-            ("unknown", {"mode": "other"}, program, "no registry target"),
-            ("missing", {}, program, "config key is missing"),
-            ("unsupported", {"mode": "fast"}, program.replace('settings["mode"]', 'settings.get("mode")'),
-             "unsupported registry selector"),
-            ("mutated", {"mode": "fast"}, program + 'REGISTRY.update({"fast": slow})\n', "mutation or escape"),
-            ("shadowed", {"mode": "fast"}, program.replace("def handle():", "def handle(REGISTRY):"), "shadowed"),
-            ("reassigned", {"mode": "fast"}, program + "REGISTRY = {}\n", "reassigned"),
-            ("type_param_shadowed", {"mode": "fast"}, program.replace("def handle():", "def handle[REGISTRY]():"),
-             "shadowed"),
-            ("literal_config", {"mode": "fast"}, 'settings = {"mode": "slow"}\n' + program,
-             "config variable is shadowed, reassigned, mutated, or escapes"),
-            ("annotated_literal", {"mode": "fast"}, 'settings: dict = {"mode": "slow"}\n' + program,
-             "config variable is shadowed, reassigned, mutated, or escapes"),
-            ("uninitialized_annassign", {"mode": "fast"}, "settings: dict\n" + program,
-             "config variable is shadowed, reassigned, mutated, or escapes"),
-            ("chained_config", {"mode": "fast"}, "settings = alias = load()\n" + program,
-             "config variable is shadowed, reassigned, mutated, or escapes"),
-        ]:
-            with self.subTest(scenario=scenario):
-                source.write_text(text)
-                settings.write_bytes(evidence.canonical(data))
-                self.bind_sources(settings.name, patterns=("*.go", "go.mod", "*.py"))
-                other = self.work.with_name(scenario)
-                self.prepare(work=other)
-                report = self.cli("gate", work=other, status=int(reason is not None))
-                self.assertEqual(self.cli("check", work=other), report)
-                explanation = self.cli("explain", "GET /env", work=other)
-                handler, = explanation["findings"][0]["environment"]
-                call, = handler["calls"]
-                self.assertEqual(handler["caller"], "handle")
-                self.assertEqual({target["target"] for target in call["candidates"]}, {"fast", "slow"})
-                worker = report["environment"]["findings"][1]
-                self.assertEqual(worker["caller"], "worker")
-                if reason is None:
-                    self.assertEqual(call["target"]["name"], scenario)
-                    self.assertEqual(call["selected_value"], scenario)
-                    self.assertEqual(worker["calls"][0]["target"]["name"], scenario)
-                else:
-                    self.assertIn(reason, call["unresolved"])
-                for path in (settings, source):
-                    previous = path.read_bytes()
-                    path.write_bytes(previous + b"\n")
-                    self.assertIn("snapshot", self.cli("check", work=other, status=2)["operational_failure"])
-                    path.write_bytes(previous)
-
-    def test_reference_example(self):
-        self.prepare()
-        report = self.cli("check")
-        self.assertEqual({f["surface"]: f["cell"] for f in report["findings"]}, {
-            "GET /notes": "both", "POST /notes": "both", "POST /notes/{id}/archive": "static_only"
-        })
-        explained = self.cli("explain", "POST /notes/{id}/archive")["findings"]
-        self.assertEqual(len(explained), 1)
-        self.assertEqual(explained[0]["static_support"][0][1], "archiveNote")
-        self.assertTrue(explained[0]["runtime_complete"])
-        self.assertEqual(self.cli("gate", status=1), report)
-
-    def test_replay_detects_a_behavioral_regression_on_a_covered_route(self):
-        class Notes(BaseHTTPRequestHandler):
-            favorited = False
-
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(evidence.canonical({"favorited": self.favorited}))
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Notes)
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        port = str(server.server_port)
-        raw = self.har.read_bytes()
-        updated = raw.replace(b"18431", port.encode())
-        self.har.write_bytes(updated)
-        self.config.write_text(self.config.read_text().replace("18431", port).replace(
-            evidence.digest(raw), evidence.digest(updated),
-        ) + """
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Archive behavior has its own test."
-
-[replay.cases.anonymous-read]
-method = "GET"
-path = "/notes"
-status = 200
-json = {"/favorited" = false}
-""")
-        self.prepare()
-        self.assertEqual(self.cli("gate", status=1)["replay"]["verdict"], "unresolved")
-        self.assertEqual(self.cli("replay")["verdict"], "pass")
-        self.assertEqual(self.cli("gate")["verdict"], "pass")
-
-        Notes.favorited = True
-        other = self.work.with_name("regression")
-        self.prepare(work=other)
-        self.cli("replay", work=other, status=1)
-        self.cli("gate", work=other, status=1)
-        report = self.cli("explain", "GET /notes", work=other)
-        self.assertEqual(report["findings"][0]["cell"], "both")
-        self.assertEqual(report["replay"]["findings"][0]["checks"][1], {
-            "field": "json", "pointer": "/favorited", "expected": False,
-            "observed": True, "match": False,
-        })
-
-    def test_replay_normalizes_percent_encoded_case_path(self):
-        requested_paths = []
-
-        class Notes(BaseHTTPRequestHandler):
-            def do_GET(self):
-                requested_paths.append(self.path)
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(evidence.canonical({"ok": True}))
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Notes)
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        port = str(server.server_port)
-        raw = self.har.read_bytes()
-        updated = raw.replace(b"18431", port.encode())
-        self.har.write_bytes(updated)
-        self.config.write_text(self.config.read_text().replace("18431", port).replace(
-            evidence.digest(raw), evidence.digest(updated),
-        ) + """
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Archive behavior has its own test."
-
-[replay.cases.encoded-read]
-method = "GET"
-path = "/%6e%6f%74%65%73"
-status = 200
-json = {"/ok" = true}
-""")
-        self.prepare()
-        replay_report = self.cli("replay")
-        self.assertEqual(replay_report["verdict"], "pass")
-        self.assertEqual(replay_report["findings"][0]["path"], "/notes")
-        self.assertEqual(requested_paths, ["/notes"])
-        self.assertEqual(self.cli("gate")["verdict"], "pass")
-
-    def test_required_outcomes_pass_and_fail_with_fresh_evidence(self):
-        runner = self.example / "run-tests.py"
-        runner.write_text(
-            "import os, pathlib\n"
-            "pathlib.Path(os.environ['CAPCOV_JUNIT']).write_text("
-            "'<testsuite><testcase classname=\"notes\" name=\"archive\"/></testsuite>')\n"
-        )
-        with self.config.open("a") as config:
-            config.write(f"""
-[[exemptions]]
-surface = "POST /notes/{{id}}/archive"
-cell = "static_only"
-reason = "Archive behavior has its own test."
-
-[outcomes]
-command = [{json.dumps(sys.executable)}, "run-tests.py"]
-required = {{archive = ["notes::archive"]}}
-""")
-        self.prepare()
-        self.assertEqual(self.cli("gate", status=1)["outcomes"]["verdict"], "unresolved")
-        self.assertEqual(self.cli("outcomes")["findings"][0]["tests"][0]["status"], "passed")
-        self.assertEqual(self.cli("gate")["outcomes"]["verdict"], "pass")
-
-        policy = self.config.read_text()
-        self.config.write_text(policy.replace("notes::archive", "notes::missing"))
-        other = self.work.with_name("other")
-        self.prepare(work=other)
-        self.assertEqual(self.cli("outcomes", work=other, status=1)["verdict"], "fail")
-        self.assertEqual(
-            self.cli("gate", work=other, status=1)["outcomes"]["findings"][0]["tests"][0]["status"],
-            "missing",
-        )
-
-    def test_namespaced_junit_outcomes_preserve_status(self):
-        runner = self.example / "run-tests.py"
-        report = """<j:testsuites xmlns:j="urn:junit">
-          <j:testsuite>
-            <j:testcase name="ok"/>
-            <j:testcase name="failed"><j:failure/></j:testcase>
-            <j:testcase name="errored"><j:failure/><j:error/></j:testcase>
-            <j:testcase name="skipped"><j:skipped/></j:testcase>
-          </j:testsuite>
-        </j:testsuites>"""
-        runner.write_text(
-            "import os, pathlib\n"
-            f"pathlib.Path(os.environ['CAPCOV_JUNIT']).write_text({report!r})\n"
-        )
-        with self.config.open("a") as config:
-            config.write(f"""
-[outcomes]
-command = [{json.dumps(sys.executable)}, "run-tests.py"]
-required = {{statuses = ["ok", "failed", "errored", "skipped"]}}
-""")
-        self.prepare()
-        result = self.cli("outcomes", status=1)
-        self.assertEqual(result["verdict"], "fail")
-        self.assertEqual(
-            [test["status"] for test in result["findings"][0]["tests"]],
-            ["passed", "failure", "error", "skipped"],
-        )
-
-    def test_mixed_profiles_with_unclassified_registration(self):
-        (self.example / "routes.py").write_text(
-            'register(get, "/health", health)\nregister(get, dynamic_path, health)\n'
-        )
-        with self.config.open("a") as config:
-            config.write("""
-[[adapters]]
-name = "treesitter-routes"
-language = "python"
-globs = ["*.py"]
-suffixes = [".py"]
-query = '''
-(call
-  function: (identifier) @register
-  arguments: (argument_list (identifier) @method . (string) @path . (identifier) @handler)
-  (#eq? @register "register")) @route
-'''
-candidate_query = '''
-(call function: (identifier) @register (#eq? @register "register")) @route
-'''
-""")
-        envelope = self.cli("discover")
-        self.assertEqual(envelope["closed"], [])
-        self.assertIn(["unclassified-route-call", "routes.py", 2], envelope["unresolved"])
-        self.assertIn(
-            {"rel": "static_surface", "args": [["GET", "/health"], "health", "routes.py", 1]},
-            envelope["facts"],
-        )
-        self.assertEqual(len(envelope["facts"]), 4)
-
-    def test_scip_resolves_across_files_and_rejects_changed_index(self):
-        entry = self.example / "main.go"
-        entry.write_text(entry.read_text().replace(
-            "func listNotes(", "func oldListNotes(",
-        ))
-        (self.example / "handlers.go").write_text("package main\n\nfunc listNotes() {}\n")
-        snapshot, _ = evidence.snapshot(self.example, ["*.go", "go.mod"])
-
-        def occurrences(file, role):
-            lines = (self.example / file).read_text().splitlines()
-            return [
-                {"range": [line, text.index(name), text.index(name) + len(name)],
-                 "symbol": f"scip-go gomod example . notes/{name}().", "symbol_roles": role}
-                for line, text in enumerate(lines)
-                for name in ("listNotes", "createNote", "archiveNote")
-                if name in text and text.lstrip().startswith("func " if role else "route(")
+            self.enterContext(patch.dict(os.environ, {"CAPCOV_TEST_VERIFIER_SECRET": "private"}))
+            launcher_path = root / "launcher.py"
+            launcher_log = root / "launcher.log"
+            launcher_path.write_text(
+                "import os, sys\n"
+                "assert 'CAPCOV_TEST_VERIFIER_SECRET' not in os.environ\n"
+                f"with open({str(launcher_log)!r}, 'a') as log:\n"
+                "    print(sys.argv[1], file=log)\n"
+                "os.execv(sys.argv[2], sys.argv[2:])\n",
+                encoding="utf-8",
+            )
+            build = [
+                sys.executable, "-c",
+                "import shutil, sys; shutil.copyfile('app.py', sys.argv[1])",
+                "{binary}",
             ]
 
-        index = self.example / "index.scip.json"
-        data = evidence.canonical({"documents": [
-            {"relative_path": "main.go", "occurrences": occurrences("main.go", 0) + occurrences("main.go", 1)},
-            {"relativePath": "handlers.go", "occurrences": occurrences("handlers.go", 1)},
-        ]})
-        index.write_bytes(data)
-        config = re.sub(
-            r'recorded_source_sha256 = "[^"]+"',
-            f'recorded_source_sha256 = "{snapshot}"',
-            self.config.read_text(),
-        )
-        self.config.write_text(config + f"""
-[scip]
-path = "index.scip.json"
-sha256 = "{evidence.digest(data)}"
-source_sha256 = "{snapshot}"
-columns = "utf8"
-""")
-        self.prepare()
-        explanation = self.cli("explain", "GET /notes")
-        self.assertEqual(explanation["scip"]["unresolved"], [])
-        self.assertEqual(
-            explanation["findings"][0]["handler_resolution"][0]["definitions"],
-            [{"file": "handlers.go", "line": 3, "byte_column": 5}],
-        )
-        index.write_bytes(data + b"\n")
-        self.assertEqual(self.cli("check", status=2)["operational_failure"], "SCIP index digest mismatch")
-
-    def test_four_cells_and_obsolete_exemption(self):
-        self.config.write_text('targets = ["GET /neither"]\n' + self.config.read_text() + '''
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Known missing archive scenario"
-''')
-        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes/12/archive"),
-                          self.request("GET", "/unknown")])
-        self.prepare()
-        report = self.cli("gate", status=1)
-        self.assertEqual({f["surface"]: f["cell"] for f in report["findings"]}, {
-            "GET /neither": "neither", "GET /notes": "both", "POST /notes": "static_only",
-            "POST /notes/{id}/archive": "both", "GET /unknown": "runtime_only",
-        })
-        self.assertEqual(report["obsolete_exemptions"][0][0], ["POST", "/notes/{id}/archive"])
-
-    def test_exemption_allows_known_gap(self):
-        self.config.write_text(self.config.read_text() + '''
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Known missing archive scenario"
-''')
-        self.prepare()
-        self.assertEqual(self.cli("gate")["verdict"], "pass")
-
-    def test_obsolete_exemption_alone_fails_gate(self):
-        self.config.write_text(self.config.read_text() + '''
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Known missing archive scenario"
-''')
-        self.rewrite_har([self.request("GET", "/notes"), self.request("POST", "/notes"),
-                          self.request("POST", "/notes/12/archive")])
-        self.prepare()
-        result = self.cli("gate", status=1)
-        self.assertTrue(all(finding["cell"] == "both" for finding in result["findings"]))
-        self.assertEqual(len(result["obsolete_exemptions"]), 1)
-        self.assertFalse(result["unresolved"])
-
-    def test_capture_evidence_is_immutable_and_excludes_har_credentials(self):
-        entry = self.request("GET", "/notes?token=example-private-token")
-        entry["request"]["headers"] = [{"name": "Authorization", "value": "Bearer example-secret"}]
-        fresh_har = self.example / "fresh.har"
-        fresh_har.write_bytes(evidence.canonical({"log": {"entries": [entry]}}))
-        self.cli("discover")
-        script = "import os, shutil, sys; shutil.copyfile(sys.argv[1], os.environ['CAPCOV_HAR'])"
-        self.cli("observe", "--capture", sys.executable, "-c", script, fresh_har)
-        observed = self.work / "observe.json"
-        before = observed.read_bytes()
-        self.assertNotIn(b"example-private-token", before)
-        self.assertNotIn(b"example-secret", before)
-        error = self.cli("observe", "--har", self.har, status=2)
-        self.assertIn("already published with different bytes", error["operational_failure"])
-        self.assertEqual(observed.read_bytes(), before)
-
-    def test_no_runtime_witness(self):
-        self.config.write_text(self.config.read_text().replace("complete = true", "complete = false"))
-        self.prepare()
-        finding, = self.cli("explain", "POST /notes/{id}/archive")["findings"]
-        self.assertEqual(finding["cell"], "unresolved")
-        self.assertFalse(finding["runtime_complete"])
-        self.assertEqual(self.cli("gate", status=1)["verdict"], "fail")
-
-    def test_go_blind_spot_prevents_static_negation(self):
-        path = self.example / "main.go"
-        path.write_text(path.read_text().replace('route("POST /notes", createNote)', 'route(os.Getenv("PATTERN"), createNote)'))
-        old_source, = re.findall(r'recorded_source_sha256 = "([a-f0-9]+)"', self.config.read_text())
-        current_source = evidence.snapshot(self.example, ["*.go", "go.mod"])[0]
-        self.config.write_text(self.config.read_text().replace(old_source, current_source))
-        self.prepare()
-        finding, = self.cli("explain", "POST /notes")["findings"]
-        self.assertEqual(finding["cell"], "unresolved")
-        self.assertFalse(finding["static_complete"])
-        self.assertIn("unclassified-route-call", [row[0] for row in self.cli("check")["unresolved"]])
-
-    def test_evidence_is_deterministic_within_run(self):
-        self.prepare()
-        before = {role: (self.work / f"{role}.json").read_bytes() for role in ("static", "observe")}
-        self.prepare()
-        self.assertEqual(before, {role: (self.work / f"{role}.json").read_bytes() for role in before})
-
-    def test_tampered_forged_and_mismatched_evidence(self):
-        self.prepare()
-        observed = self.work / "observe.json"
-        original = observed.read_bytes()
-        altered = evidence.parse(original)
-        altered["facts"] = []
-        observed.write_bytes(evidence.canonical(altered) + b"\n")
-        self.assertIn("authentication", self.cli("check", status=2)["operational_failure"])
-
-        # Keep the genuine privileged producer fields and substitute an invented credential.
-        altered["authentication"] = "a" * 64
-        observed.write_bytes(evidence.canonical(altered) + b"\n")
-        self.assertIn("authentication", self.cli("check", status=2)["operational_failure"])
-
-        observed.write_bytes(original)
-        ticket = evidence.parse((self.work / "run.json").read_bytes())["binding"]
-        key = (self.work / "key").read_bytes()
-        recorded = evidence.parse(original)
-        for field in ("run_id", "source_sha256"):
-            wrong = evidence.seal(key, recorded["producer"], {**ticket, field: "a" * 64})
-            observed.write_bytes(evidence.canonical(wrong) + b"\n")
-            self.assertIn("binding mismatch", self.cli("check", status=2)["operational_failure"])
-
-        observed.write_bytes(original)
-        (self.example / "main.go").write_bytes(b"package changed\n")
-        self.assertIn("snapshot", self.cli("gate", status=2)["operational_failure"])
-
-    def test_literal_priority_and_template_ambiguity(self):
-        go = self.example / "main.go"
-        go.write_text(go.read_text().replace('route("GET /notes", listNotes)', '''
-            route("GET /notes", listNotes)
-            route("GET /notes/{id}", listNotes)
-            route("GET /{group}/active", listNotes)
-            route("GET /notes/latest", listNotes)
-        '''))
-        old, = re.findall(r'recorded_source_sha256 = "([a-f0-9]+)"', self.config.read_text())
-        current = evidence.snapshot(self.example, ["*.go", "go.mod"])[0]
-        self.config.write_text(self.config.read_text().replace(old, current))
-        self.rewrite_har([self.request("GET", "/notes/latest"), self.request("GET", "/notes/active")])
-        self.prepare()
-        report = self.cli("gate", status=1)
-        findings = {row["surface"]: row for row in report["findings"]}
-        self.assertEqual(findings["GET /notes/latest"]["cell"], "both")
-        self.assertEqual(findings["GET /notes/{id}"]["cell"], "unresolved")
-        self.assertIn(["ambiguous-route-match", ["GET", "/notes/active"]], report["unresolved"])
-
-    def test_recorded_capture_rejects_another_source(self):
-        source = self.example / "main.go"
-        source.write_bytes(source.read_bytes() + b"\n// different source\n")
-        self.cli("discover")
-        error = self.cli("observe", "--har", self.har, status=2)
-        self.assertIn("recorded HAR source snapshot mismatch", error["operational_failure"])
-
-    def test_registered_executable_plugin(self):
-        path = self.example / "plugin"
-        path.write_text(f"#!{sys.executable}\n" + '''
-import json
-import sys
-
-sys.stderr.write("plugin diagnostic\\n" * 8192)
-request = json.load(sys.stdin)
-assert "main.go" in request["files"]
-assert request["format"] == "capcov-producer/v1"
-json.dump({
-    "format": "capcov-evidence/v1",
-    "producer": request["producer"],
-    "binding": request["binding"],
-    "facts": [{"rel": "static_surface", "args": [["GET", "/notes"], "listNotes", "main.go", 19]}],
-    "closed": [],
-    "unresolved": [],
-}, sys.stdout)
-''')
-        self.config.write_text(self.config.read_text() + f'''
-[plugins.static]
-name = "fixture-plugin"
-version = "1.0.0"
-path = "plugin"
-sha256 = "{hashlib.sha256(path.read_bytes()).hexdigest()}"
-''')
-        self.prepare()
-        finding, = self.cli("explain", "GET /notes")["findings"]
-        self.assertEqual(finding["cell"], "both")
-        self.assertFalse(finding["static_complete"])
-        self.assertEqual(self.cli("gate", status=1)["verdict"], "fail")
-        path.write_text(path.read_text() + "\n# changed")
-        error = self.cli("discover", status=2)
-        self.assertIn("plugin executable digest mismatch", error["operational_failure"])
-
-    def test_registered_plugin_response_size_limit(self):
-        path = self.example / "plugin"
-        config = self.config.read_text()
-        for excess in (0, 1):
-            with self.subTest(excess=excess):
-                path.write_text(f"#!{sys.executable}\n" + f"""
-import json
-import sys
-
-request = json.load(sys.stdin)
-body = json.dumps({{
-    "format": "capcov-evidence/v1",
-    "producer": request["producer"],
-    "binding": request["binding"],
-    "facts": [],
-    "closed": [],
-    "unresolved": [],
-}})
-sys.stdout.write(body.ljust(1_048_576 + {excess}))
-""")
-                self.config.write_text(config + f'''
-[plugins.static]
-name = "fixture-plugin"
-version = "1.0.0"
-path = "plugin"
-sha256 = "{hashlib.sha256(path.read_bytes()).hexdigest()}"
-''')
-                work = self.work.with_name(f"limit-{excess}")
-                if excess:
-                    failure = self.cli("discover", work=work, status=2)
-                    self.assertIn("plugin response exceeds evidence limit", failure["operational_failure"])
-                    self.assertFalse((work / "static.json").exists())
-                else:
-                    self.assertEqual(self.cli("discover", work=work)["facts"], [])
-
-    def test_source_change_after_capture_prevents_publication(self):
-        self.cli("discover")
-        source = self.example / "main.go"
-        script = ("import os, pathlib, shutil, sys;"
-                  "shutil.copyfile(sys.argv[1], os.environ['CAPCOV_HAR']);"
-                  "pathlib.Path(sys.argv[2]).write_text('package mutated\\n')")
-        report = self.cli("observe", "--capture", sys.executable, "-c", script, self.har, source, status=2)
-        self.assertIn("source snapshot mismatch", report["operational_failure"])
-        self.assertFalse((self.work / "observe.json").exists())
-
-    def test_two_way_stale_exemptions_and_incomplete_runs(self):
-        base = self.config.read_text()
-        self.config.write_text(base + '''
-[[exemptions]]
-surface = "POST /notes/{note_id}/archive"
-cell = "static_only"
-reason = "Shape-matched exemption"
-''')
-        self.prepare()
-        self.assertEqual(self.cli("gate")["verdict"], "pass")
-
-        self.config.write_text(base + '''
-[[exemptions]]
-surface = "POST /notes/{note_id}/archive"
-cell = "static_only"
-reason = "First"
-
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Duplicate shape"
-''')
-        dup = self.work.with_name("dup")
-        self.prepare(work=dup)
-        self.assertIn("duplicate exemption", self.cli("gate", work=dup, status=2)["operational_failure"])
-
-        for name, extra in [
-            ("typo", '[[exemptions]]\nsurface = "GET /notes/missing"\ncell = "static_only"\nreason = "Typo"\n'),
-            ("missing_runtime", '[[exemptions]]\nsurface = "GET /notes/gone"\ncell = "runtime_only"\nreason = "Removed"\n'),
-            ("changed_cell", '[[exemptions]]\nsurface = "POST /notes/{id}/archive"\ncell = "neither"\nreason = "Wrong cell"\n'),
-        ]:
-            with self.subTest(name=name):
-                self.config.write_text(base + extra)
-                other = self.work.with_name(name)
-                self.prepare(work=other)
-                report = self.cli("gate", work=other, status=1)
-                self.assertEqual(len(report["obsolete_exemptions"]), 1)
-
-        self.config.write_text(base.replace("complete = true", "complete = false") + '''
-[[exemptions]]
-surface = "POST /notes/{id}/archive"
-cell = "static_only"
-reason = "Keep while runtime is incomplete"
-
-[[exemptions]]
-surface = "GET /notes/gone"
-cell = "runtime_only"
-reason = "Keep while runtime is incomplete"
-''')
-        incomplete = self.work.with_name("incomplete")
-        self.prepare(work=incomplete)
-        report = self.cli("gate", work=incomplete, status=1)
-        self.assertEqual(report["obsolete_exemptions"], [])
-
-    def test_two_way_static_shape_collision(self):
-        go = self.example / "main.go"
-        original = go.read_text()
-        for scenario, replacement in [
-            ("distinct", 'route("GET /notes", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{note_id}", listNotes)'),
-            ("mixed_exact_and_shape", 'route("GET /notes", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{note_id}", listNotes)'),
-        ]:
-            with self.subTest(scenario=scenario):
-                go.write_text(original.replace('route("GET /notes", listNotes)', replacement))
-                self.bind_sources()
-                work = self.work.with_name(scenario)
-                self.prepare(work=work)
-                report = self.cli("gate", work=work, status=1)
-                self.assertIn(["colliding-static-surfaces", ["GET", "/notes/{param}"]], report["unresolved"])
-                self.assertTrue(all(not finding["static_complete"] for finding in report["findings"]))
-
-    def test_sqlite_replay_rejects_traversal_and_symlinks(self):
-        outside = self.example.parent / "outside.sqlite3"
-        with closing(sqlite3.connect(outside)) as db, db:
-            db.execute("CREATE TABLE notes (id INTEGER, archived INTEGER)")
-            db.execute("INSERT INTO notes VALUES (1, 0)")
-        (self.example / "link.sqlite3").symlink_to(outside)
-        (self.example / "sub").symlink_to(self.example.parent)
-        base = self.config.read_text()
-        self.prepare()
-        for scenario, database, expected_status, snippet in [
-            ("traversal", "../escape.sqlite3", 2, "relative to the config"),
-            ("symlink_file", "link.sqlite3", 2, "symlink"),
-            ("symlink_dir", "sub/outside.sqlite3", 2, "symlink"),
-            ("missing_file", "missing.sqlite3", 1, "SQLite lookup failed"),
-        ]:
-            with self.subTest(scenario=scenario):
-                self.config.write_text(base + f'''
-[replay.cases.archive]
-method = "POST"
-path = "/notes/1/archive"
-status = 200
-
-[[replay.cases.archive.sqlite]]
-database = {json.dumps(database)}
-table = "notes"
-key = {{ id = 1 }}
-column = "archived"
-before = {{ value = 0 }}
-after = {{ value = 1 }}
-''')
-                other = self.work.with_name(f"replay-{scenario}")
-                self.prepare(work=other)
-                result = self.cli("replay", work=other, status=expected_status)
-                if expected_status == 2:
-                    self.assertIn(snippet, result["operational_failure"])
-                else:
-                    self.assertIn(snippet, result["findings"][0]["checks"][0]["observed"]["unresolved"])
-
-    def test_busy_work_directory_reports_operational_failure(self):
-        self.prepare()
-        with (self.work / "lock").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            run = subprocess.run(
-                [sys.executable, "-m", "capcov", "--config", str(self.config),
-                 "--work", str(self.work), "gate"],
-                capture_output=True, cwd=HERE, timeout=5,
+            # Target server written in Python (no external toolchain needed)
+            (target_root / "app.py").write_text(
+                'import json, os, sqlite3, sys\n'
+                'from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n'
+                '\n'
+                'def route(spec, fn): pass\n'
+                '\n'
+                'def get_note():\n'
+                '    return 200\n'
+                '\n'
+                'route("GET /notes/{id}", get_note)\n'
+                '\n'
+                'class H(BaseHTTPRequestHandler):\n'
+                '    def log_message(self, *a): pass\n'
+                '    def do_GET(self):\n'
+                '        db = os.path.join(os.environ["CAPCOV_FIXTURE_ROOT"], "notes.sqlite3")\n'
+                '        with sqlite3.connect(db) as c:\n'
+                '            row = c.execute("SELECT title FROM notes WHERE id = ?", ("SECRET_DB_KEY",)).fetchone()\n'
+                '        val = row[0] if row else "missing"\n'
+                '        body = json.dumps({"title": val, "secret": "SECRET_OBSERVED_VAL"}).encode()\n'
+                '        self.send_response(200)\n'
+                '        self.send_header("Content-Type", "application/json")\n'
+                '        self.send_header("Content-Length", str(len(body)))\n'
+                '        self.end_headers()\n'
+                '        self.wfile.write(body)\n'
+                '\n'
+                'if __name__ == "__main__":\n'
+                '    port = int(os.environ["PORT"])\n'
+                '    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()\n',
+                encoding="utf-8",
             )
-        self.assertEqual(run.returncode, 2)
-        self.assertIn("another CapCov command", json.loads(run.stderr)["operational_failure"])
 
-    def test_replay_requires_fresh_fixture_after_interrupted_attempt(self):
-        self.add_policy('''
-[replay.cases.example]
-method = "POST"
-path = "/notes"
-status = 200
-''')
-        issued = self.cli("discover")
-        attempt = self.work / "replay-attempt.json"
-        attempt.write_bytes(evidence.canonical({"run_id": issued["binding"]["run_id"]}) + b"\n")
-        failure = self.cli("replay", status=2)
-        self.assertIn("reset the fixture", failure["operational_failure"])
-        self.assertFalse((self.work / "replay.json").exists())
+            db_path = fixture_root / "notes.sqlite3"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT)")
+                conn.execute("INSERT INTO notes (id, title) VALUES ('SECRET_DB_KEY', 'SECRET_CELL_VAL')")
+                conn.commit()
 
-    def test_replay_rejects_invalid_expectations_before_attempt(self):
-        self.add_policy('''
-[replay.cases.example]
-method = "POST"
-path = "/notes"
-status = 200
-json = {"/expected" = 2026-12-03}
-''')
-        self.cli("discover")
-        self.cli("replay", status=2)
-        self.assertFalse((self.work / "replay-attempt.json").exists())
-        self.assertFalse((self.work / "replay.json").exists())
+            capture_script = policy_root / "capture.py"
+            capture_script.write_text(
+                "import json, os, pathlib, urllib.request\n"
+                "base = os.environ['CAPCOV_ORIGIN']\n"
+                "urllib.request.urlopen(base + '/notes/SECRET_PARAM_VAL').read()\n"
+                "har = {'log': {'entries': [\n"
+                "  {'request': {'method': 'GET', 'url': base + '/notes/SECRET_PARAM_VAL'}, 'response': {'status': 200}},\n"
+                "  {'request': {'method': 'GET', 'url': base + '/SECRET_UNMATCHED'}, 'response': {'status': 200}},\n"
+                "]}}\n"
+                "pathlib.Path(os.environ['CAPCOV_HAR']).write_text(json.dumps(har))\n",
+                encoding="utf-8",
+            )
 
-    def test_outcomes_and_replay_envelopes_and_completeness_authority(self):
-        class Notes(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(evidence.canonical({"ok": True}))
+            config_path = policy_root / "capcov.toml"
+            config_path.write_text(
+                '[capcov]\n'
+                'source = "."\n\n'
+                '[[adapters]]\n'
+                'name = "py-routes"\n'
+                'language = "python"\n'
+                'globs = ["*.py"]\n'
+                'suffixes = [".py"]\n'
+                'query = """\n'
+                '(call function: (identifier) @f (#eq? @f "route")\n'
+                '  arguments: (argument_list (string) @path . (identifier) @handler)) @route\n'
+                '"""\n\n'
+                '[execution]\n'
+                f'launcher = {json.dumps([sys.executable, str(launcher_path)])}\n\n'
+                '[runtime]\n'
+                f'build = {json.dumps(build)}\n'
+                f'serve = [{json.dumps(sys.executable)}, "{{binary}}"]\n'
+                'ready_path = "/notes/ready"\n\n'
+                '[observe]\n'
+                'complete = true\n\n'
+                '[replay.journeys.holdout-check]\n'
+                'steps = [\n'
+                '  { method = "GET", path = "/notes/SECRET_PARAM_VAL", status = 200, json = { "/secret" = "SECRET_EXPECTED_PAYLOAD" }, sqlite = [{ database = "notes.sqlite3", table = "notes", key = { id = "SECRET_DB_KEY" }, column = "title", before = { value = "SECRET_CELL_VAL" }, after = { value = "SECRET_NEW_CELL" } }] },\n'
+                '  { method = "GET", path = "/SECRET_UNMATCHED", status = 200 }\n'
+                ']\n\n'
+                '[[claims]]\n'
+                'id = "holdout-gap"\n'
+                'tier = "gap"\n'
+                'surface = "GET /notes/{id}"\n'
+                'waived = true\n'
+                'reason = "SECRET_CLAIM_REASON"\n',
+                encoding="utf-8",
+            )
 
-            def log_message(self, *args):
-                pass
+            # Mount policy_root as 0500 read-only and files as 0400!
+            for item in policy_root.iterdir():
+                item.chmod(0o400)
+            policy_root.chmod(0o500)
+            try:
+                disc = _cli(config_path, work_dir, "discover", target=target_root, fixture_root=fixture_root)
+                self.assertEqual(disc["format"], "capcov-evidence/v2")
+                self.assertIn("runtime_binary_sha256", disc["binding"])
 
-        server = HTTPServer(("127.0.0.1", 0), Notes)
-        thread = Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        port = str(server.server_port)
-        raw_har = self.har.read_bytes()
-        updated_har = raw_har.replace(b"18431", port.encode())
-        self.har.write_bytes(updated_har)
-
-        runner = self.example / "run-tests.py"
-        runner.write_text(
-            "import os, pathlib\n"
-            "pathlib.Path(os.environ['CAPCOV_JUNIT']).write_text("
-            "'<testsuite><testcase classname=\"notes\" name=\"archive\"/></testsuite>')\n"
-        )
-        self.config.write_text(self.config.read_text().replace("18431", port).replace(
-            evidence.digest(raw_har), evidence.digest(updated_har),
-        ) + f"""
-[[exemptions]]
-surface = "POST /notes/{{id}}/archive"
-cell = "static_only"
-reason = "Archive behavior has its own test."
-
-[outcomes]
-command = [{json.dumps(sys.executable)}, "run-tests.py"]
-required = {{archive = ["notes::archive"]}}
-
-[replay.cases.anonymous-read]
-method = "GET"
-path = "/notes"
-status = 200
-json = {{"/ok" = true}}
-""")
-        self.prepare()
-        self.assertEqual(self.cli("outcomes")["verdict"], "pass")
-        self.assertEqual(self.cli("replay")["verdict"], "pass")
-        self.assertEqual(self.cli("gate")["verdict"], "pass")
-
-        run_binding = evidence.parse((self.work / "run.json").read_bytes())["binding"]
-        key = (self.work / "key").read_bytes()
-
-        outcomes_path = self.work / "outcomes.json"
-        outcomes_raw = outcomes_path.read_bytes()
-        outcomes_env = evidence.parse(outcomes_raw)
-        self.assertEqual(outcomes_env["format"], "capcov-evidence/v1")
-        self.assertEqual(outcomes_env["producer"]["class"], "outcomes")
-        self.assertEqual(outcomes_env["binding"], run_binding)
-        self.assertIsNotNone(evidence.DIGEST.fullmatch(outcomes_env["artifact_sha256"]))
-        self.assertEqual(outcomes_env["closed"], [{
-            "rel": "test_observations",
-            "scope_args": [run_binding["run_id"], run_binding["policy_sha256"]],
-            "predicate": "junit-outcomes/v1",
-        }])
-
-        replay_path = self.work / "replay.json"
-        replay_raw = replay_path.read_bytes()
-        replay_env = evidence.parse(replay_raw)
-        self.assertEqual(replay_env["format"], "capcov-evidence/v1")
-        self.assertEqual(replay_env["producer"]["class"], "replay")
-        self.assertEqual(replay_env["binding"], run_binding)
-        self.assertIsNone(replay_env["artifact_sha256"])
-        self.assertEqual(replay_env["closed"], [{
-            "rel": "replay_case",
-            "scope_args": [run_binding["run_id"], run_binding["policy_sha256"]],
-            "predicate": "http-replay/v1",
-        }])
-
-        # Re-sealing either envelope with closed = [] prevents gate from passing.
-        for path, raw, env, section in [
-            (outcomes_path, outcomes_raw, outcomes_env, "outcomes"),
-            (replay_path, replay_raw, replay_env, "replay"),
-        ]:
-            with self.subTest(unclosed=section):
-                unclosed = evidence.seal(
-                    key, env["producer"], env["binding"],
-                    artifact_sha256=env["artifact_sha256"],
-                    facts=env["facts"], closed=[], unresolved=env["unresolved"],
+                obs = _cli(
+                    config_path,
+                    work_dir,
+                    "observe",
+                    "--serve",
+                    "--capture",
+                    sys.executable,
+                    str(capture_script),
+                    target=target_root,
+                    fixture_root=fixture_root,
                 )
-                path.write_bytes(evidence.canonical(unclosed) + b"\n")
-                failed = self.cli("gate", status=1)
-                self.assertEqual(failed["verdict"], "fail")
-                self.assertEqual(failed[section]["verdict"], "fail")
-                path.write_bytes(raw)
-                self.assertEqual(self.cli("gate")["verdict"], "pass")
+                self.assertEqual(obs["format"], "capcov-evidence/v2")
+                self.assertTrue((work_dir / "runtime-observe.json").is_file())
 
-        # Tampering with either envelope fails HMAC authentication (status=2).
-        for path, raw, env, section in [
-            (outcomes_path, outcomes_raw, outcomes_env, "outcomes"),
-            (replay_path, replay_raw, replay_env, "replay"),
-        ]:
-            with self.subTest(tampered=section):
-                altered = {**env, "facts": []}
-                path.write_bytes(evidence.canonical(altered) + b"\n")
-                self.assertIn("authentication", self.cli("gate", status=2)["operational_failure"])
-                path.write_bytes(raw)
+                rep = _cli(
+                    config_path,
+                    work_dir,
+                    "replay",
+                    "--serve",
+                    target=target_root,
+                    fixture_root=fixture_root,
+                    status=1,
+                )
+                self.assertEqual(rep["verdict"], "fail")
 
-        # Unresolved replay writes a valid capcov-evidence/v1 envelope with closed == [].
-        server.shutdown()
-        unresolved_work = self.work.with_name("unresolved-replay")
-        self.prepare(work=unresolved_work)
-        self.cli("outcomes", work=unresolved_work)
-        self.assertEqual(self.cli("replay", work=unresolved_work, status=1)["verdict"], "fail")
-        unresolved_binding = evidence.parse((unresolved_work / "run.json").read_bytes())["binding"]
-        unresolved_replay = evidence.parse((unresolved_work / "replay.json").read_bytes())
-        self.assertEqual(unresolved_replay["format"], "capcov-evidence/v1")
-        self.assertEqual(unresolved_replay["producer"]["class"], "replay")
-        self.assertEqual(unresolved_replay["binding"], unresolved_binding)
-        self.assertIsNone(unresolved_replay["artifact_sha256"])
-        self.assertEqual(unresolved_replay["closed"], [])
-        unresolved_gate = self.cli("gate", work=unresolved_work, status=1)
-        self.assertEqual(unresolved_gate["verdict"], "fail")
-        self.assertEqual(unresolved_gate["replay"]["verdict"], "fail")
-
-    def test_go_wrapper_reports_additional_registration(self):
-        go = self.example / "main.go"
-        go.write_text(go.read_text().replace(
-            "http.HandleFunc(pattern, handler)",
-            'http.HandleFunc(pattern, handler); http.HandleFunc("GET /extra", listNotes)',
-        ))
-        static = self.cli("discover")
-        self.assertFalse(static["closed"])
-        self.assertEqual(
-            [row[0] for row in static["unresolved"]],
-            ["unclassified-route-call"],
-        )
-
-    def test_explain_resolves_two_way_template_alias(self):
-        self.prepare()
-        report = self.cli("explain", "POST /notes/{note_id}/archive")
-        self.assertEqual(
-            [finding["surface"] for finding in report["findings"]],
-            ["POST /notes/{id}/archive"],
-        )
-
-    def test_reserved_path_escapes_are_distinct_across_inventories(self):
-        go = self.example / "main.go"
-        go.write_text(go.read_text().replace(
-            'route("GET /notes", listNotes)',
-            'route("GET /notes/a:b", listNotes)\n\troute("GET /notes/a%3ab", listNotes)',
-        ))
-        self.bind_sources()
-        self.rewrite_har([
-            self.request("GET", "/notes/a%3Ab"),
-            self.request("POST", "/notes"),
-            self.request("POST", "/notes/1/archive"),
-        ])
-        self.prepare()
-        report = self.cli("gate", status=1)
-        cells = {finding["surface"]: finding["cell"] for finding in report["findings"]}
-        self.assertEqual(cells["GET /notes/a%3Ab"], "both")
-        self.assertEqual(cells["GET /notes/a:b"], "static_only")
-
-    def test_har_rfc3986_normalization_and_blind_spots(self):
-        go = self.example / "main.go"
-        go.write_text(go.read_text().replace(
-            'route("GET /notes", listNotes)\n\troute("POST /notes", createNote)',
-            'route("GET /notes/別", listNotes)\n\troute("GET /notes/@me:summary", listNotes)',
-        ))
-        self.bind_sources()
-        self.rewrite_har([
-            self.request("POST", "/notes/ship%20it/archive"),
-            self.request("GET", "/notes/%E5%88%A5"),
-            self.request("GET", "/notes/@me:summary"),
-        ])
-        self.prepare()
-        report = self.cli("gate")
-        self.assertEqual(report["verdict"], "pass")
-        self.assertEqual(
-            {f["surface"]: f["cell"] for f in report["findings"]},
-            {
-                "POST /notes/{id}/archive": "both",
-                "GET /notes/別": "both",
-                "GET /notes/@me:summary": "both",
-            },
-        )
-
-        for name, bad_path in [
-            ("encoded-slash", "/notes/a%2Fb"),
-            ("encoded-nul", "/notes/a%00b"),
-            ("encoded-dotdot", "/notes/%2e%2e/secret"),
-        ]:
-            with self.subTest(name=name):
-                self.rewrite_har([self.request("GET", bad_path)])
-                other = self.work.with_name(name)
-                self.prepare(work=other)
-                observed = evidence.parse((other / "observe.json").read_bytes())
-                self.assertEqual(observed["closed"], [])
-                self.assertIn(["unclassified-har-entry", None, None], observed["unresolved"])
-                gate_report = self.cli("gate", work=other, status=1)
-                self.assertEqual(gate_report["verdict"], "fail")
-                self.assertIn(["unclassified-har-entry", None, None], gate_report["unresolved"])
-
-    def test_observe_ignore_paths_and_ignore_statuses_policy(self):
-        base = self.config.read_text()
-        self.config.write_text(base + """
-ignore_paths = ["/favicon.ico", "/static/**"]
-ignore_statuses = [400, 401, 404]
-""")
-
-        def entry(method, path, status):
-            return {"request": {"method": method, "url": f"http://127.0.0.1:18431{path}"},
-                    "response": {"status": status}}
-
-        # 400-only validation test on POST /notes must NOT credit it as exercised.
-        self.rewrite_har([
-            entry("GET", "/notes", 200),
-            entry("POST", "/notes", 400),
-            entry("POST", "/notes/12/archive", 200),
-            entry("GET", "/favicon.ico", 404),
-            entry("GET", "/static/app.js", 200),
-            entry("GET", "/notes/missing", 404),
-        ])
-        only_400 = self.work.with_name("only-400")
-        self.prepare(work=only_400)
-        check_report = self.cli("check", work=only_400)
-        self.assertEqual(
-            {f["surface"]: f["cell"] for f in check_report["findings"]},
-            {"GET /notes": "both", "POST /notes": "static_only", "POST /notes/{id}/archive": "both"},
-        )
-        self.assertTrue(all(f["runtime_complete"] for f in check_report["findings"]))
-        self.assertEqual(check_report["unresolved"], [])
-        self.assertEqual(self.cli("gate", work=only_400, status=1)["verdict"], "fail")
-
-        # Including 201 on POST /notes alongside ignored paths/statuses allows gate to pass.
-        self.rewrite_har([
-            entry("GET", "/notes", 200),
-            entry("POST", "/notes", 400),
-            entry("POST", "/notes", 201),
-            entry("POST", "/notes/12/archive", 200),
-            entry("GET", "/favicon.ico", 404),
-            entry("GET", "/static/app.js", 200),
-            entry("GET", "/notes/unauthorized", 401),
-        ])
-        passing = self.work.with_name("passing")
-        self.prepare(work=passing)
-        pass_report = self.cli("gate", work=passing)
-        self.assertEqual(pass_report["verdict"], "pass")
-        self.assertTrue(all(f["cell"] == "both" and f["runtime_complete"] for f in pass_report["findings"]))
-
-        # Unignored 500 still emits unsuccessful-har-response, sets runtime_complete=False, and fails gate.
-        self.rewrite_har([
-            entry("GET", "/notes", 200),
-            entry("POST", "/notes", 201),
-            entry("POST", "/notes/12/archive", 200),
-            entry("GET", "/notes", 500),
-        ])
-        server_err = self.work.with_name("server-err")
-        self.prepare(work=server_err)
-        err_report = self.cli("gate", work=server_err, status=1)
-        self.assertEqual(err_report["verdict"], "fail")
-        self.assertIn(["unsuccessful-har-response", None, None], err_report["unresolved"])
-        self.assertTrue(all(not f["runtime_complete"] for f in err_report["findings"]))
-
-        # Invalid ignore_paths, ignore_statuses, or plugin+filter combinations fail during discover with status=2.
-        plugin_block = (
-            '[plugins.observe]\n'
-            'name = "fixture-plugin"\n'
-            'version = "1.0.0"\n'
-            'path = "plugin"\n'
-            f'sha256 = "{"0" * 64}"\n'
-        )
-        for name, snippet, expected_error in [
-            ("relative-path", 'ignore_paths = ["relative"]\n', None),
-            ("dotdot-path", 'ignore_paths = ["/../bad"]\n', None),
-            ("dot-segment", 'ignore_paths = ["/notes/."]\n', None),
-            ("template-braces", 'ignore_paths = ["/notes/{id}"]\n', None),
-            ("encoded-slash-glob", 'ignore_paths = ["/notes/%2f*"]\n', None),
-            ("space-path", 'ignore_paths = ["/notes/hello world"]\n', None),
-            ("status-200", "ignore_statuses = [200]\n", None),
-            ("status-bool", "ignore_statuses = [true]\n", None),
-            ("plugin-ignore-paths", 'ignore_paths = ["/favicon.ico"]\n' + plugin_block,
-             "observe filters require built-in HAR observation"),
-            ("plugin-ignore-statuses", "ignore_statuses = [404]\n" + plugin_block,
-             "observe filters require built-in HAR observation"),
-        ]:
-            with self.subTest(name=name):
-                self.config.write_text(base + snippet)
-                invalid = self.work.with_name(f"invalid-{name}")
-                failure = self.cli("discover", work=invalid, status=2)
-                self.assertIn("operational_failure", failure)
-                if expected_error is not None:
-                    self.assertIn(expected_error, failure["operational_failure"])
-
-
-class Supervision(unittest.TestCase):
-    def test_medium_literal_inventory_fits_default_budget(self):
-        source = ["source"]
-        run = ["run", "http", "localhost", 80]
-        policy = ["source", "policy"]
-        inventories = [
-            ("literal", [["GET", f"/page-{index}"] for index in range(350)],
-             [["GET", f"/page-{index}"] for index in range(350)]),
-            ("parameterized", [["GET", f"/r{index}/{{id}}"] for index in range(300)],
-             [["GET", f"/r{index}/1"] for index in range(300)]),
-        ]
-        with Worker() as worker:
-            for kind, declared_routes, observed_routes in inventories:
-                static = ["static",
-                          [["static_surface", [route, "handler", "main.go", 1]] for route in declared_routes],
-                          [["static_surface", source, "go-query-inventory/v1"]], []]
-                runtime = ["observe", [["runtime_surface", [route, 200]] for route in observed_routes],
-                           [["runtime_surface", run, "har-capture-inventory/v1"]], []]
-                contract = ["contract",
-                            [["declared_surface", [route, "api.json", "/paths"]] for route in declared_routes],
-                            [["declared_surface", policy, "openapi-path-inventory/v1"]], []]
-                for command, scopes, roles in (
-                    ("judge", [source, run], [static, runtime]),
-                    ("judge-parity", [source, run, policy], [static, runtime, contract]),
+                redacted = _cli(
+                    config_path,
+                    work_dir,
+                    "gate",
+                    "--redact",
+                    target=target_root,
+                    fixture_root=fixture_root,
+                    status=1,
+                )
+                self.assertEqual(redacted["verdict"], "fail")
+                serialized = json.dumps(redacted)
+                for secret in (
+                    "SECRET_PARAM_VAL",
+                    "SECRET_UNMATCHED",
+                    "SECRET_EXPECTED_PAYLOAD",
+                    "SECRET_OBSERVED_VAL",
+                    "SECRET_DB_KEY",
+                    "SECRET_CELL_VAL",
+                    "SECRET_NEW_CELL",
+                    "SECRET_CLAIM_REASON",
+                    "body_sha256",
                 ):
-                    with self.subTest(kind=kind, command=command):
-                        verdict, findings, obsolete, gaps = worker.request(
-                            [command, 100_000, scopes, *roles, [], []]
-                        )
-                        self.assertEqual(verdict, "pass")
-                        self.assertEqual(len(findings), len(declared_routes))
-                        self.assertEqual((obsolete, gaps), ([], []))
+                    self.assertNotIn(secret, serialized, f"gate --redact leaked {secret!r}")
 
-    def test_two_way_target_alias_and_incomplete_parity_exemption(self):
-        source = ["source"]
-        run = ["run", "http", "localhost", 80]
-        policy = ["source", "policy"]
-        route = ["GET", "/notes/{id}"]
-        alias = ["GET", "/notes/{note_id}"]
-        static = ["static", [["static_surface", [route, "handler", "main.go", 1]]],
-                  [["static_surface", source, "go-query-inventory/v1"]], []]
-        runtime = ["observe", [["runtime_surface", [["GET", "/notes/1"], 200]]],
-                   [["runtime_surface", run, "har-capture-inventory/v1"]], []]
-        contract = ["contract", [["declared_surface", [route, "api.json", "/paths"]]],
-                    [["declared_surface", policy, "openapi-path-inventory/v1"]], []]
-        with Worker() as worker:
-            verdict, findings, *_ = worker.request(
-                ["judge", 100_000, [source, run], static, runtime, [alias], []]
-            )
-            self.assertEqual(verdict, "pass")
-            self.assertEqual([finding[:2] for finding in findings], [[route, "both"]])
-            verdict, findings, obsolete, _ = worker.request(
-                ["judge-parity", 100_000, [source, run, policy], static, ["observe", [], [], []],
-                 contract, [], [[alias, ["present", "present", "absent"], "Pending observation"]]]
-            )
-            self.assertEqual(verdict, "fail")
-            self.assertEqual(findings[0][1], ["present", "present", "unknown"])
-            self.assertEqual(obsolete, [])
+                self.assertEqual(
+                    {row["surface"] for row in redacted["findings"]},
+                    {"GET /notes/{param}", "GET /{param}"},
+                )
+                journey = redacted["replay"]["journeys"][0]
+                self.assertEqual(journey["failure_kind"], "replay-step-failed")
+                self.assertEqual(
+                    [step["surface_tuple"] for step in journey["steps"]],
+                    [["http", "GET", "/notes/{param}"], ["http", "GET", "/{param}"]],
+                )
+                self.assertEqual(
+                    [(c["field"], c.get("phase"), c["match"]) for c in journey["steps"][0]["checks"]["items"]],
+                    [("status", None, True), ("json", None, False), ("sqlite", "before", True), ("sqlite", "after", False)],
+                )
+                error = _cli(policy_root / "SECRET_POLICY_PATH", work_dir, "gate", "--redact", status=2)
+                self.assertEqual(error, {"operational_failure": "gate-operational-failure"})
+                self.assertEqual(launcher_log.read_text().splitlines(), ["build", "serve", "capture", "serve"])
+            finally:
+                policy_root.chmod(0o700)
 
-            # Dead absent*3 exemptions outside Targets are still obsolete even when static is incomplete.
-            dead_absent = [["GET", "/notes/typo"], ["absent", "absent", "absent"], "Dead typo"]
-            for name, incomplete_static in [
-                ("unclosed", ["static", [], [], []]),
-                ("blind", ["static", [], [], [["blind", "x", 1]]]),
+    def test_polymorphic_http_cli_rpc_fn_reconcile_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            work = root / "work"
+            src.mkdir()
+
+            (src / "app.py").write_text(
+                'def http_route(p, fn): pass\n'
+                'def cli_cmd(sub, args, fn): pass\n'
+                'def rpc_ep(svc, meth, fn): pass\n'
+                'def fn_ep(fn): pass\n'
+                '\n'
+                'def get_notes(): pass\n'
+                'def cli_archive(): pass\n'
+                'def rpc_archive(): pass\n'
+                'def helper_fn(): pass\n'
+                '\n'
+                'http_route("GET /notes", get_notes)\n'
+                'cli_cmd("notes archive", "<id> --force", cli_archive)\n'
+                'rpc_ep("notes.v1.NotesService", "ArchiveNote", rpc_archive)\n'
+                'fn_ep(helper_fn)\n',
+                encoding="utf-8",
+            )
+            har_path = root / "run.har"
+            har_bytes = evidence.canonical({
+                "log": {"entries": [{"request": {"method": "GET", "url": "http://127.0.0.1:8080/notes"}, "response": {"status": 200}}]}
+            })
+            har_path.write_bytes(har_bytes)
+
+            cli_log = root / "cli.jsonl"
+            cli_log.write_text(
+                json.dumps({"subcommands": ["notes", "archive"], "args": ["42", "--force"], "exit_code": 0}) + "\n",
+                encoding="utf-8",
+            )
+            rpc_log = root / "rpc.jsonl"
+            rpc_log.write_text(
+                json.dumps({"service": "notes.v1.NotesService", "method": "ArchiveNote", "status": "OK"}) + "\n",
+                encoding="utf-8",
+            )
+            source_sha, _ = evidence.snapshot(src, ["*.py"])
+
+            config_path = root / "capcov.toml"
+            config_path.write_text(
+                '[capcov]\n'
+                'source = "src"\n\n'
+                '[[adapters]]\n'
+                'name = "py-http"\n'
+                'surface_kind = "http"\n'
+                'language = "python"\n'
+                'globs = ["*.py"]\n'
+                'suffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "http_route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n\n'
+                '[[adapters]]\n'
+                'name = "py-cli"\n'
+                'surface_kind = "cli"\n'
+                'language = "python"\n'
+                'globs = ["*.py"]\n'
+                'suffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "cli_cmd") arguments: (argument_list (string) @subcommand . (string) @args . (identifier) @handler)) @route"""\n\n'
+                '[[adapters]]\n'
+                'name = "py-rpc"\n'
+                'surface_kind = "rpc"\n'
+                'language = "python"\n'
+                'globs = ["*.py"]\n'
+                'suffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "rpc_ep") arguments: (argument_list (string) @service . (string) @method . (identifier) @handler)) @route"""\n\n'
+                '[[adapters]]\n'
+                'name = "py-fn"\n'
+                'surface_kind = "fn"\n'
+                'language = "python"\n'
+                'globs = ["*.py"]\n'
+                'suffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "fn_ep") arguments: (argument_list (identifier) @handler)) @route"""\n\n'
+                '[observe]\n'
+                'origin = "http://127.0.0.1:8080"\n'
+                'complete = true\n'
+                f'recorded_sha256 = "{evidence.digest(har_bytes)}"\n'
+                f'recorded_source_sha256 = "{source_sha}"\n\n'
+                '[cli]\n'
+                f'binary_sha256 = "{"f" * 64}"\n\n'
+                '[rpc]\n'
+                'authority = "127.0.0.1:9000"\n\n'
+                '[[exemptions]]\n'
+                'surface = "fn:app::helper_fn"\n'
+                'cell = "static_only"\n'
+                'reason = "Internal library fn tested via RPC"\n',
+                encoding="utf-8",
+            )
+
+            _cli(config_path, work, "discover")
+            _cli(config_path, work, "observe", "--har", har_path, "--cli", cli_log, "--rpc", rpc_log)
+            report = _cli(config_path, work, "gate", status=0)
+            self.assertEqual(report["verdict"], "pass")
+            cells = {f["surface"]: f["cell"] for f in report["findings"]}
+            self.assertEqual(
+                cells,
+                {
+                    "GET /notes": "both",
+                    "cli:notes archive <param> --force": "both",
+                    "rpc:notes.v1.NotesService/ArchiveNote": "both",
+                    "fn:app::helper_fn": "static_only",
+                },
+            )
+
+
+class Phase3StaticGraphAndBranchesTests(unittest.TestCase):
+    def test_multihop_scip_config_recovered_forbid_reach_isolation_and_slicing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            work = root / "work"
+            src.mkdir()
+
+            main_py = (
+                'def route(p, fn): pass\n'
+                'def archive_fast():\n'
+                '    save_repo()\n'
+                'def archive_slow(): pass\n'
+                'ARCHIVERS = {"fast": archive_fast, "slow": archive_slow}\n'
+                'def archive_note():\n'
+                '    return ARCHIVERS[settings["mode"]]()\n'
+                'def unsafe_handler(cb):\n'
+                '    return cb()\n'
+                'route("POST /notes/{id}/archive", archive_note)\n'
+                'route("GET /unsafe", unsafe_handler)\n'
+            )
+            repo_py = (
+                'def save_repo():\n'
+                '    write_sql("notes")\n'
+                'def write_sql(tbl): pass\n'
+            )
+            (src / "main.py").write_text(main_py, encoding="utf-8")
+            (src / "repo.py").write_text(repo_py, encoding="utf-8")
+            (src / "settings.json").write_bytes(evidence.canonical({"mode": "fast"}))
+
+            source_sha, _ = evidence.snapshot(src, ["*.py"], ["main.py", "settings.json"])
+
+            def span_for(text, needle, line_idx):
+                col = text.splitlines()[line_idx].index(needle)
+                return [line_idx, col, col + len(needle)]
+
+            scip_doc = evidence.canonical({
+                "documents": [
+                    {
+                        "relative_path": "main.py",
+                        "occurrences": [
+                            {"range": span_for(main_py, "archive_note", 5), "symbol": "scip py main.archive_note().", "symbol_roles": 1},
+                            {"range": span_for(main_py, "archive_note", 9), "symbol": "scip py main.archive_note().", "symbol_roles": 0},
+                            {"range": span_for(main_py, "archive_fast", 1), "symbol": "scip py main.archive_fast().", "symbol_roles": 1},
+                            {"range": span_for(main_py, "save_repo", 2), "symbol": "scip py repo.save_repo().", "symbol_roles": 0},
+                            {"range": span_for(main_py, "unsafe_handler", 7), "symbol": "scip py main.unsafe_handler().", "symbol_roles": 1},
+                            {"range": span_for(main_py, "unsafe_handler", 10), "symbol": "scip py main.unsafe_handler().", "symbol_roles": 0},
+                        ],
+                    },
+                    {
+                        "relative_path": "repo.py",
+                        "occurrences": [
+                            {"range": span_for(repo_py, "save_repo", 0), "symbol": "scip py repo.save_repo().", "symbol_roles": 1},
+                            {"range": span_for(repo_py, "write_sql", 1), "symbol": "scip py repo.write_sql().", "symbol_roles": 0},
+                            {"range": span_for(repo_py, "write_sql", 2), "symbol": "scip py repo.write_sql().", "symbol_roles": 1},
+                        ],
+                    },
+                ]
+            })
+            (src / "index.scip.json").write_bytes(scip_doc)
+
+            har_bytes = evidence.canonical({
+                "log": {
+                    "entries": [
+                        {"request": {"method": "POST", "url": "http://127.0.0.1:8080/notes/1/archive"}, "response": {"status": 200}},
+                        {"request": {"method": "GET", "url": "http://127.0.0.1:8080/unsafe"}, "response": {"status": 200}},
+                    ]
+                }
+            })
+            (root / "run.har").write_bytes(har_bytes)
+
+            branch_trace = root / "branches.jsonl"
+            branch_trace.write_text(
+                json.dumps({"surface": "POST /notes/{id}/archive", "branch_id": "conditional:return_statement:L7:C5", "trace_id": "t1"}) + "\n"
+                + json.dumps({"surface": "GET /unsafe", "branch_id": "conditional:return_statement:L9:C5", "trace_id": "t2"}) + "\n",
+                encoding="utf-8",
+            )
+
+            config_path = root / "capcov.toml"
+            config_text = (
+                '[capcov]\n'
+                'source = "src"\n\n'
+                '[[adapters]]\n'
+                'name = "py-routes"\n'
+                'language = "python"\n'
+                'globs = ["*.py"]\n'
+                'suffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n'
+                'branch_nodes = ["return_statement"]\n\n'
+                '[[store_profiles]]\n'
+                'name = "sql-write"\n'
+                'language = "python"\n'
+                'entity = "notes"\n'
+                'op_kind = "write"\n'
+                'pattern = "write_sql"\n\n'
+                '[[environment.python]]\n'
+                'file = "main.py"\n'
+                'config = "settings.json"\n'
+                'variable = "settings"\n'
+                'caller = "archive_note"\n\n'
+                '[scip]\n'
+                'path = "index.scip.json"\n'
+                f'sha256 = "{evidence.digest(scip_doc)}"\n'
+                f'source_sha256 = "{source_sha}"\n'
+                'columns = "utf8"\n'
+                'language = "python"\n\n'
+                '[observe]\n'
+                'origin = "http://127.0.0.1:8080"\n'
+                'complete = true\n'
+                f'recorded_sha256 = "{evidence.digest(har_bytes)}"\n'
+                f'recorded_source_sha256 = "{source_sha}"\n'
+                'branch_trace = "branches.jsonl"\n\n'
+                '[graph]\n'
+                'must_reach = [{ surface = "POST /notes/{id}/archive", target = "store:notes" }]\n'
+                'forbid_reach = [{ surface = "POST /notes/{id}/archive", target = "store:secrets" }]\n'
+            )
+            config_path.write_text(config_text, encoding="utf-8")
+
+            _cli(config_path, work, "discover")
+            _cli(config_path, work, "observe", "--har", root / "run.har", "--branch-trace", branch_trace)
+            rep = _cli(config_path, work, "gate", status=0)
+            self.assertEqual(rep["verdict"], "pass")
+            by_surf = {f["surface"]: f for f in rep["findings"]}
+            self.assertTrue(by_surf["POST /notes/{param}/archive"]["reachability_closed"])
+            self.assertFalse(by_surf["GET /unsafe"]["reachability_closed"])
+            self.assertEqual(rep["graph"][0]["verdict"], "pass")
+            self.assertEqual(rep["graph"][1]["verdict"], "pass")
+
+            # Impact slicing: explain --affected-by and check --changed
+            aff = _cli(config_path, work, "explain", "--affected-by", "store:notes")
+            self.assertEqual(aff["impacted_surfaces"], [["http", "POST", "/notes/{param}/archive"]])
+            chg = _cli(config_path, work, "check", "--changed", "repo.py")
+            self.assertEqual(chg["impacted_surfaces"], [["http", "POST", "/notes/{param}/archive"]])
+
+            # forbid_reach on /unsafe MUST fail due to unresolved dynamic call
+            config_bad = root / "capcov_bad.toml"
+            config_bad.write_text(
+                config_text.replace(
+                    'forbid_reach = [{ surface = "POST /notes/{id}/archive", target = "store:secrets" }]',
+                    'forbid_reach = [{ surface = "GET /unsafe", target = "store:secrets" }]',
+                ),
+                encoding="utf-8",
+            )
+            work_bad = root / "work_bad"
+            _cli(config_bad, work_bad, "discover")
+            _cli(config_bad, work_bad, "observe", "--har", root / "run.har", "--branch-trace", branch_trace)
+            rep_bad = _cli(config_bad, work_bad, "gate", status=1)
+            self.assertEqual(rep_bad["graph"][1]["failure_kind"], "unresolved-forbid-reach-call")
+
+
+class Phase4ExampleGoHarAndFlowsTests(unittest.TestCase):
+    def test_base_go_har_example_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            config = EXAMPLE / "capcov.toml"
+            har = EXAMPLE / "e2e/run.har"
+            _cli(config, work, "discover")
+            _cli(config, work, "observe", "--har", har)
+            exp = _cli(config, work, "explain", "POST /notes/{id}/archive")
+            self.assertEqual(exp["findings"][0]["surface"], "POST /notes/{param}/archive")
+            self.assertEqual(exp["findings"][0]["cell"], "static_only")
+            gate = _cli(config, work, "gate", status=1)
+            self.assertEqual(gate["verdict"], "fail")
+            self.assertEqual(
+                {f["surface"]: f["cell"] for f in gate["findings"]},
+                {
+                    "GET /notes": "both",
+                    "POST /notes": "both",
+                    "POST /notes/{param}/archive": "static_only",
+                },
+            )
+
+    @unittest.skipUnless(shutil.which("go") is not None, "Go toolchain required for --serve build")
+    def test_go_har_stateful_serve_journey_vectors_and_noop_bug_catch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = {**os.environ, "HOME": str(tmp_path), "GOCACHE": str(tmp_path / "go-cache")}
+            work = tmp_path / "work"
+            config = EXAMPLE / "capcov-stateful.toml"
+            capture_script = tmp_path / "capture.py"
+            capture_script.write_text(
+                "import json, os, pathlib, urllib.request\n"
+                "base = os.environ['CAPCOV_ORIGIN']\n"
+                "urllib.request.urlopen(base + '/notes').read()\n"
+                "req = urllib.request.Request(base + '/notes', data=json.dumps({'title': 'obs'}).encode(), headers={'Content-Type': 'application/json'}, method='POST')\n"
+                "created = json.loads(urllib.request.urlopen(req).read())\n"
+                "urllib.request.urlopen(urllib.request.Request(base + '/notes/' + created['id'] + '/archive', method='POST')).read()\n"
+                "har = {'log': {'entries': [\n"
+                "  {'request': {'method': 'GET', 'url': base + '/notes'}, 'response': {'status': 200}},\n"
+                "  {'request': {'method': 'POST', 'url': base + '/notes'}, 'response': {'status': 201}},\n"
+                "  {'request': {'method': 'POST', 'url': base + '/notes/' + created['id'] + '/archive'}, 'response': {'status': 200}},\n"
+                "]}}\n"
+                "pathlib.Path(os.environ['CAPCOV_HAR']).write_text(json.dumps(har))\n",
+                encoding="utf-8",
+            )
+            # Run with GOCACHE/HOME set in subprocess environment
+            for cmd_args, expected_rc in [
+                (["--config", str(config), "--work", str(work), "discover"], 0),
+                (["--config", str(config), "--work", str(work), "observe", "--serve", "--capture", sys.executable, str(capture_script)], 0),
+                (["--config", str(config), "--work", str(work), "replay", "--serve"], 0),
+                (["--config", str(config), "--work", str(work), "gate"], 0),
             ]:
-                with self.subTest(parity_incomplete=name):
-                    verdict, _, obsolete, _ = worker.request(
-                        ["judge-parity", 100_000, [source, run, policy],
-                         incomplete_static, runtime, contract, [], [dead_absent]]
+                proc = subprocess.run([sys.executable, "-m", "capcov", *cmd_args], capture_output=True, cwd=HERE, env=env)
+                self.assertEqual(proc.returncode, expected_rc, proc.stderr.decode())
+                out = json.loads(proc.stdout)
+            self.assertEqual(out["verdict"], "pass")
+            self.assertEqual(out["replay"]["journeys"][0]["verdict"], "pass")
+
+            # Introduce a 200 OK no-op mutation bug in a copied target dir and verify replay --serve catches it!
+            buggy = tmp_path / "buggy"
+            shutil.copytree(EXAMPLE, buggy, copy_function=shutil.copyfile)
+            for item in [buggy, *buggy.rglob("*")]:
+                item.chmod(0o700 if item.is_dir() else 0o600)
+            main_go = buggy / "main.go"
+            main_go.write_text(
+                main_go.read_text().replace("notes[i].Archived = true", "// BUG: noop"),
+                encoding="utf-8",
+            )
+            work_bug = tmp_path / "work_bug"
+            for cmd_args, expected_rc in [
+                (["--config", str(config), "--target", str(buggy), "--work", str(work_bug), "discover"], 0),
+                (["--config", str(config), "--target", str(buggy), "--work", str(work_bug), "replay", "--serve"], 1),
+            ]:
+                proc = subprocess.run([sys.executable, "-m", "capcov", *cmd_args], capture_output=True, cwd=HERE, env=env)
+                self.assertEqual(proc.returncode, expected_rc, proc.stderr.decode())
+                bug_rep = json.loads(proc.stdout)
+            self.assertEqual(bug_rep["verdict"], "fail")
+            self.assertEqual(bug_rep["journeys"][0]["steps"][2]["outcome_tag"], "fail")
+
+    def test_efsm_flows_plan_execute_and_unreachable_transition_blocks_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "app.py").write_text('def route(p, fn): pass\ndef h(): pass\nroute("GET /notes", h)\n', encoding="utf-8")
+
+            config_path = root / "capcov.toml"
+            config_path.write_text(
+                '[capcov]\nsource = "src"\n'
+                '[[adapters]]\nname = "py"\nlanguage = "python"\nglobs = ["*.py"]\nsuffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n'
+                '[observe]\norigin = "http://127.0.0.1:8080"\ncomplete = true\n'
+                '[flows]\ninitial_facts = []\n'
+                '[[flows.transitions]]\nname = "reachable"\npreconditions = []\nadd = ["done"]\nremove = []\nstep = { method = "GET", path = "/notes", status = 200 }\n'
+                '[[flows.transitions]]\nname = "unreachable"\npreconditions = ["impossible_guard"]\nadd = []\nremove = []\nstep = { method = "GET", path = "/notes", status = 200 }\n',
+                encoding="utf-8",
+            )
+            plan_out = root / "plan.json"
+            plan = _cli(config_path, None, "flows", "--out", plan_out)
+            self.assertTrue(plan_out.is_file())
+            self.assertEqual(plan["covered_transitions"], ["reachable"])
+            self.assertEqual(plan["unreachable_transitions"], ["unreachable"])
+            self.assertEqual(plan["unresolved"], [["unreachable-efsm-transition", "unreachable", None]])
+
+            # Executing replay + gate with unreachable EFSM transition blocks gate!
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    port = srv.server_address[1]
+                    har_bytes = evidence.canonical({
+                        "log": {"entries": [{"request": {"method": "GET", "url": f"http://127.0.0.1:{port}/notes"}, "response": {"status": 200}}]}
+                    })
+                    src_sha, _ = evidence.snapshot(src, ["*.py"])
+                    config_path.write_text(
+                        config_path.read_text().replace(
+                            'origin = "http://127.0.0.1:8080"\ncomplete = true',
+                            f'origin = "http://127.0.0.1:{port}"\ncomplete = true\n'
+                            f'recorded_sha256 = "{evidence.digest(har_bytes)}"\n'
+                            f'recorded_source_sha256 = "{src_sha}"',
+                        ),
+                        encoding="utf-8",
                     )
-                    self.assertEqual(verdict, "fail")
-                    self.assertEqual(obsolete, [dead_absent])
+                    (root / "run.har").write_bytes(har_bytes)
+                    work = root / "work"
+                    _cli(config_path, work, "discover")
+                    _cli(config_path, work, "observe", "--har", root / "run.har")
+                    _cli(config_path, work, "replay", status=1)
+                    gate = _cli(config_path, work, "gate", status=1)
+                    self.assertIn(["unreachable-efsm-transition", "unreachable", None], gate["unresolved"])
+                finally:
+                    srv.shutdown()
 
-            # In 2-way mode with incomplete runtime and Targets = [], neither and statically-present
-            # runtime_only exemptions are still obsolete.
-            notes_static = ["static", [["static_surface", [["GET", "/notes"], "listNotes", "main.go", 1]]],
-                            [["static_surface", source, "go-query-inventory/v1"]], []]
-            dead_neither = [["GET", "/notes/typo"], "neither", "Dead typo"]
-            dead_runtime_only = [["GET", "/notes"], "runtime_only", "Already statically present"]
-            verdict, _, obsolete, _ = worker.request(
-                ["judge", 100_000, [source, run], notes_static, ["observe", [], [], []],
-                 [], [dead_neither, dead_runtime_only]]
+
+class Phase5To7DifferentialFaultsAndSpecTests(unittest.TestCase):
+    def test_differential_porting_record_diff_regression_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc_dir = root / "inc"
+            cand_dir = root / "cand"
+            inc_dir.mkdir()
+            cand_dir.mkdir()
+            src_code = 'def route(p, fn): pass\ndef get_notes(): pass\ndef archive(): pass\nroute("GET /notes", get_notes)\nroute("POST /notes/{id}/archive", archive)\n'
+            (inc_dir / "app.py").write_text(src_code, encoding="utf-8")
+            (cand_dir / "app.py").write_text(src_code, encoding="utf-8")
+
+            state = {"regression": True, "fixed_missing": True}
+
+            class PortServer(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    code = 500 if state["regression"] else 200
+                    body = b'{"ok":true}' if code == 200 else b'{"ok":false}'
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_POST(self):
+                    # Incumbent returns buggy 200 on missing; candidate returns fixed 404
+                    code = 404 if state["fixed_missing"] else 200
+                    self.send_response(code)
+                    self.end_headers()
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), PortServer) as srv:
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    port = srv.server_address[1]
+                    har_bytes = evidence.canonical({
+                        "log": {"entries": [
+                            {"request": {"method": "GET", "url": f"http://127.0.0.1:{port}/notes"}, "response": {"status": 200}},
+                            {"request": {"method": "POST", "url": f"http://127.0.0.1:{port}/notes/1/archive"}, "response": {"status": 200}},
+                        ]}
+                    })
+                    (root / "run.har").write_bytes(har_bytes)
+                    inc_sha, _ = evidence.snapshot(inc_dir, ["*.py"])
+
+                    base_toml = (
+                        '[capcov]\nsource = "."\n'
+                        '[[adapters]]\nname = "py"\nlanguage = "python"\nglobs = ["*.py"]\nsuffixes = [".py"]\n'
+                        'query = """(call function: (identifier) @f (#eq? @f "route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n'
+                        '[observe]\n'
+                        f'origin = "http://127.0.0.1:{port}"\ncomplete = true\n'
+                        f'recorded_sha256 = "{evidence.digest(har_bytes)}"\n'
+                        f'recorded_source_sha256 = "{inc_sha}"\n'
+                        '[replay.journeys.list-ok]\n'
+                        'steps = [{ method = "GET", path = "/notes", status = 200, json = { "/ok" = true } }]\n'
+                    )
+                    # Incumbent expects 200 on missing note (buggy), candidate checks 404 (fixed)
+                    inc_cfg = inc_dir / "capcov.toml"
+                    inc_cfg.write_text(
+                        base_toml + '[vectors.archive-missing]\nmethod = "POST"\npath = "/notes/missing/archive"\nstatus = 200\n',
+                        encoding="utf-8",
+                    )
+                    state["regression"] = False
+                    state["fixed_missing"] = False
+                    inc_work = root / "inc_work"
+                    _cli(inc_cfg, inc_work, "discover")
+                    _cli(inc_cfg, inc_work, "observe", "--har", root / "run.har")
+                    _cli(inc_cfg, inc_work, "replay")
+                    exp_path = root / "expectations.json"
+                    _cli(inc_cfg, inc_work, "record", "--out", exp_path)
+                    exp_sha = evidence.digest(exp_path.read_bytes())
+
+                    # Candidate has regression (GET /notes -> 500) AND bug fix (archive-missing -> 404)
+                    shutil.copy2(exp_path, cand_dir / "expectations.json")
+                    cand_cfg = cand_dir / "capcov.toml"
+                    cand_cfg.write_text(
+                        base_toml
+                        + '[vectors.archive-missing]\nmethod = "POST"\npath = "/notes/missing/archive"\nstatus = 404\n'
+                        + f'[expectations]\npath = "expectations.json"\nsha256 = "{exp_sha}"\n',
+                        encoding="utf-8",
+                    )
+                    state["regression"] = True
+                    state["fixed_missing"] = True
+                    cand_work1 = root / "cand_work1"
+                    _cli(cand_cfg, cand_work1, "discover")
+                    _cli(cand_cfg, cand_work1, "observe", "--har", root / "run.har")
+                    _cli(cand_cfg, cand_work1, "replay", status=1)
+                    gate1 = _cli(cand_cfg, cand_work1, "gate", status=1)
+                    self.assertEqual(gate1["verdict"], "fail")
+
+                    diff_rep = _cli(None, None, "diff", inc_work, cand_work1)
+                    self.assertEqual([d["journey"] for d in diff_rep["journey_deltas"]], ["list-ok"])
+                    self.assertEqual([d["vector"] for d in diff_rep["vector_deltas"]], ["archive-missing"])
+
+                    # Repair regression and record intentional override for the bug fix -> gate passes!
+                    state["regression"] = False
+                    cand_cfg.write_text(
+                        cand_cfg.read_text()
+                        + '\n[[expectations.overrides]]\nkind = "vector"\nkey = "archive-missing"\n'
+                        + 'incumbent = "pass"\nexpected = "fail"\n'
+                        + 'reason = "Fixed incumbent 200-on-missing bug to 404"\n',
+                        encoding="utf-8",
+                    )
+                    cand_work2 = root / "cand_work2"
+                    _cli(cand_cfg, cand_work2, "discover")
+                    _cli(cand_cfg, cand_work2, "observe", "--har", root / "run.har")
+                    _cli(cand_cfg, cand_work2, "replay")
+                    gate2 = _cli(cand_cfg, cand_work2, "gate", status=0)
+                    self.assertEqual(gate2["verdict"], "pass")
+                finally:
+                    srv.shutdown()
+
+    def test_faults_qualification_naive_unsettled_and_idempotent_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text('def route(p, fn): pass\ndef create(): pass\nroute("POST /items", create)\n', encoding="utf-8")
+            mode = {"idempotent": False}
+            store_state = {"effects": {}, "records": {}}
+            lock = threading.Lock()
+
+            class FaultSrv(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    if self.path == "/_probe":
+                        with lock:
+                            payload = evidence.canonical(store_state)
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                def do_POST(self):
+                    if self.path == "/_reset":
+                        with lock:
+                            store_state["effects"].clear()
+                            store_state["records"].clear()
+                        self.send_response(200)
+                        self.end_headers()
+                        return
+                    eid = self.headers.get("X-CapCov-Effect-Id", "e1")
+                    idem = self.headers.get("Idempotency-Key", "")
+                    with lock:
+                        if mode["idempotent"] and idem and idem in store_state["records"]:
+                            pass
+                        else:
+                            store_state["effects"][eid] = store_state["effects"].get(eid, 0) + 1
+                            if idem:
+                                store_state["records"][idem] = "ok"
+                    self.send_response(201)
+                    self.end_headers()
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), FaultSrv) as srv:
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    port = srv.server_address[1]
+                    har_bytes = evidence.canonical({
+                        "log": {"entries": [{"request": {"method": "POST", "url": f"http://127.0.0.1:{port}/items"}, "response": {"status": 201}}]}
+                    })
+                    (root / "run.har").write_bytes(har_bytes)
+                    src_sha, _ = evidence.snapshot(root, ["*.py"])
+                    cfg_base = (
+                        '[capcov]\nsource = "."\n'
+                        '[[adapters]]\nname = "py"\nlanguage = "python"\nglobs = ["*.py"]\nsuffixes = [".py"]\n'
+                        'query = """(call function: (identifier) @f (#eq? @f "route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n'
+                        f'[observe]\norigin = "http://127.0.0.1:{port}"\ncomplete = true\n'
+                        f'recorded_sha256 = "{evidence.digest(har_bytes)}"\nrecorded_source_sha256 = "{src_sha}"\n'
+                        '[faults]\nmax_schedules = 5\ninject = ["timeout", "http_503", "crash_before", "crash_after"]\n'
+                        'timeout_seconds = 0.2\nreset_path = "/_reset"\n'
+                        'stores = [{ name = "primary", probe_path = "/_probe" }]\n'
+                    )
+                    cfg_naive = root / "naive.toml"
+                    cfg_naive.write_text(
+                        cfg_base + 'ops = [{ name = "create", method = "POST", path = "/items", idempotency_header = "Idempotency-Key", retry = true }]\n',
+                        encoding="utf-8",
+                    )
+                    w1 = root / "w1"
+                    _cli(cfg_naive, w1, "discover")
+                    _cli(cfg_naive, w1, "observe", "--har", root / "run.har")
+                    f_naive = _cli(cfg_naive, w1, "faults", status=1)
+                    self.assertIn("effect_applied_twice", {s["failure_kind"] for s in f_naive["schedules"]})
+
+                    # Unsettled history (retry = false) -> unresolved!
+                    cfg_unsettled = root / "unsettled.toml"
+                    cfg_unsettled.write_text(
+                        cfg_base + 'ops = [{ name = "create", method = "POST", path = "/items", idempotency_header = "Idempotency-Key", retry = false }]\n',
+                        encoding="utf-8",
+                    )
+                    w2 = root / "w2"
+                    _cli(cfg_unsettled, w2, "discover")
+                    _cli(cfg_unsettled, w2, "observe", "--har", root / "run.har")
+                    f_uns = _cli(cfg_unsettled, w2, "faults", status=1)
+                    self.assertFalse(f_uns["complete"])
+                    self.assertIn("pending_operation_unresolved", {s["failure_kind"] for s in f_uns["schedules"]})
+
+                    # Idempotent server -> passes across all schedules and gate passes!
+                    mode["idempotent"] = True
+                    w3 = root / "w3"
+                    _cli(cfg_naive, w3, "discover")
+                    _cli(cfg_naive, w3, "observe", "--har", root / "run.har")
+                    f_ok = _cli(cfg_naive, w3, "faults", status=0)
+                    self.assertEqual(f_ok["verdict"], "pass")
+                    gate_ok = _cli(cfg_naive, w3, "gate", status=0)
+                    self.assertEqual(gate_ok["verdict"], "pass")
+                finally:
+                    srv.shutdown()
+
+    def test_openspec_foda_profiles_and_three_tier_claims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "openspec").mkdir(parents=True)
+            (src / "app.py").write_text(
+                'def route(p, fn): pass\ndef list_notes(): pass\ndef archive_note(): pass\n'
+                'route("GET /notes", list_notes)\nroute("POST /notes/{id}/archive", archive_note)\n',
+                encoding="utf-8",
             )
-            self.assertEqual(verdict, "fail")
-            self.assertEqual(obsolete, [dead_neither, dead_runtime_only])
+            (src / "openspec" / "spec.md").write_text(
+                "# Notes\n### Requirement: list-notes\n#### Scenario: basic\nCalls `GET /notes`.\n"
+                "### Requirement: archive-note\n#### Scenario: archive\nCalls `POST /notes/{id}/archive`.\n",
+                encoding="utf-8",
+            )
+            script = root / "junit_runner.py"
+            script.write_text(
+                "import os, pathlib\n"
+                "pathlib.Path(os.environ['CAPCOV_JUNIT']).write_text('<testsuite><testcase classname=\"t\" name=\"ok\"/></testsuite>')\n",
+                encoding="utf-8",
+            )
+            har_min = evidence.canonical({
+                "log": {"entries": [{"request": {"method": "GET", "url": "http://127.0.0.1:8080/notes"}, "response": {"status": 200}}]}
+            })
+            (root / "min.har").write_bytes(har_min)
+            src_sha, _ = evidence.snapshot(src, ["*.py", "openspec/**/spec.md", "openspec/spec.md"])
 
-    def test_unicode_and_independent_requests(self):
-        with Worker() as worker:
-            pid = worker.process.pid
-            self.assertEqual(worker.request(["echo", 'café 🐊 "別"\n']), 'café 🐊 "別"\n')
-            self.assertEqual(worker.request(["echo", ["別", 2]]), ["別", 2])
-            self.assertEqual(worker.process.pid, pid)
+            cfg_path = root / "capcov.toml"
+            cfg_path.write_text(
+                '[capcov]\nsource = "src"\n'
+                '[[adapters]]\nname = "py"\nlanguage = "python"\nglobs = ["*.py"]\nsuffixes = [".py"]\n'
+                'query = """(call function: (identifier) @f (#eq? @f "route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n'
+                '[contract.openspec]\nroot = "openspec"\n'
+                '[observe]\norigin = "http://127.0.0.1:8080"\ncomplete = true\n'
+                f'recorded_sha256 = "{evidence.digest(har_min)}"\nrecorded_source_sha256 = "{src_sha}"\n'
+                '[outcomes]\n'
+                f'command = [{json.dumps(sys.executable)}, {json.dumps(str(script))}]\n'
+                'required = { smoke = ["t::ok"] }\n'
+                '[features]\n'
+                'active = "minimal"\n'
+                'mandatory = ["core"]\n'
+                'optional = ["archive"]\n'
+                'alt = [["storage", ["memory", "sqlite"]]]\n'
+                '[features.profiles.minimal]\nselected = ["core", "memory"]\n'
+                '[features.profiles.bad]\nselected = ["core", "memory", "sqlite"]\n'
+                '[features.surfaces]\n"POST /notes/{id}/archive" = ["archive"]\n'
+                '[[claims]]\nid = "c-list"\ntier = "confirmed"\nsurface = "GET /notes"\nchecks = ["outcome:smoke"]\nwaived = false\n'
+                '[[claims]]\nid = "c-arch"\ntier = "gap"\nsurface = "POST /notes/{id}/archive"\nwaived = false\n',
+                encoding="utf-8",
+            )
 
-    def test_timeout_restarts_real_worker(self):
-        with Worker() as worker:
-            original = worker.process
-            os.kill(original.pid, signal.SIGSTOP)
-            with self.assertRaisesRegex(WorkerFailure, "timeout"):
-                worker.request(["echo", "stopped"], timeout=0.1)
-            self.assertIsNotNone(original.poll())
-            self.assertEqual(worker.request(["echo", "recovered"]), "recovered")
+            # Invalid FODA profile rejected with operational failure status=2
+            bad_err = _cli(cfg_path, root / "w_bad", "discover", profile="bad", status=2)
+            self.assertIn("alt", bad_err["operational_failure"])
 
-    def test_inference_exhaustion_restarts_real_worker(self):
-        static = ["static", [], [["static_surface", ["source"], "go-query-inventory/v1"]], []]
-        runtime_scope = ["run", "http", "localhost", 80]
-        runtime = ["observe", [], [["runtime_surface", runtime_scope, "har-capture-inventory/v1"]], []]
-        args = [[["source"], runtime_scope], static, runtime, [["GET", "/test"]], []]
-        with Worker() as worker:
-            original = worker.process
-            with self.assertRaisesRegex(WorkerFailure, "inference"):
-                worker.request(["judge", 0, *args])
-            self.assertIsNotNone(original.poll())
-            self.assertEqual(worker.request(["judge", 1000, *args])[1][0][1], "neither")
+            # Valid minimal profile scopes out archive route & its unwaived gap claim!
+            work = root / "w_min"
+            _cli(cfg_path, work, "discover", profile="minimal")
+            _cli(cfg_path, work, "observe", "--har", root / "min.har")
+            _cli(cfg_path, work, "outcomes")
+            gate = _cli(cfg_path, work, "gate", status=0)
+            self.assertEqual(gate["verdict"], "pass")
+            self.assertEqual(gate["scoped_out_surfaces"], [["http", "POST", "/notes/{param}/archive"]])
+            self.assertEqual([f["surface"] for f in gate["findings"]], ["GET /notes"])
+            self.assertEqual(gate["claims"][0]["verdict"], "pass")
 
-    def test_worker_rejects_role_and_completeness_violation(self):
-        context = [["source"], ["run", "http", "localhost", 80]]
-        no_runtime = ["observe", [], [], []]
-        static_witness = ["static_surface", ["source"], "go-query-inventory/v1"]
-        with Worker() as worker:
-            against_policy = [
-                ("producer role", no_runtime),
-                ("evidence rows", ["static", [["runtime_surface", [["GET", "/x"], 200]]], [], []]),
-                ("completeness", ["static", [], [static_witness], [["blind", "x", 1]]]),
-                ("completeness", ["static", [], [["static_surface", ["other"], "go-query-inventory/v1"]], []]),
-            ]
-            for reason, invalid_static in against_policy:
-                with self.subTest(reason=reason), self.assertRaisesRegex(WorkerFailure, reason):
-                    worker.request(["judge", 1000, context, invalid_static, no_runtime, [], []])
+    def test_external_static_and_contract_plugins_and_operational_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "app.py").write_text("# plugin scanned\n", encoding="utf-8")
+            src_sha, _ = evidence.snapshot(src, ["*.py"])
 
-    def test_worker_validates_completeness_scope_shape(self):
-        static_scope = ["source"]
-        runtime_scope = ["run", "https", "localhost", 443]
-        static = ["static", [], [["static_surface", static_scope, "go-query-inventory/v1"]], []]
-        runtime = ["observe", [], [["runtime_surface", runtime_scope, "har-capture-inventory/v1"]], []]
-        with Worker() as worker:
-            for invalid in (["run"], ["run", "ftp", "localhost", 443], ["run", "https", "localhost", "443"]):
-                with self.subTest(scope=invalid), self.assertRaisesRegex(WorkerFailure, "completeness"):
-                    invalid_runtime = ["observe", [], [["runtime_surface", invalid, "har-capture-inventory/v1"]], []]
-                    worker.request(["judge", 1000, [static_scope, invalid], static, invalid_runtime, [], []])
-            invalid = ["source", "policy", "extra"]
-            invalid_static = ["static", [], [["static_surface", invalid, "go-query-inventory/v1"]], []]
-            with self.assertRaisesRegex(WorkerFailure, "completeness"):
-                worker.request(["judge", 1000, [invalid, runtime_scope], invalid_static, runtime, [], []])
-            verdict, *_ = worker.request(["judge", 1000, [static_scope, runtime_scope], static, runtime, [], []])
-            self.assertEqual(verdict, "pass")
+            static_plug = root / "plug_static.py"
+            static_plug.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "req = json.load(sys.stdin)\n"
+                "out = {\n"
+                "  'format': 'capcov-evidence/v2',\n"
+                "  'producer': req['producer'],\n"
+                "  'binding': req['binding'],\n"
+                "  'facts': [{'rel': 'static_surface', 'args': [['http', 'GET', '/health'], 'h', 'app.py', 1]}],\n"
+                "  'closed': [{'rel': 'static_surface', 'scope_args': req['scope_args'], 'predicate': 'static-inventory/v2'}],\n"
+                "  'unresolved': [],\n"
+                "}\n"
+                "sys.stdout.write(json.dumps(out))\n",
+                encoding="utf-8",
+            )
+            static_plug.chmod(0o700)
 
-    def test_worker_rejects_wrong_contract_authority_and_scope(self):
-        static = ["static", [], [], []]
-        runtime = ["observe", [], [], []]
-        scope = [["source"], ["run", "http", "localhost", 80], ["source", "policy"]]
-        declaration = ["declared_surface", [["GET", "/x"], "api.json", "/paths/~1x/get"]]
-        wrong_witness = ["declared_surface", ["source", "other-policy"], "openapi-path-inventory/v1"]
-        with Worker() as worker:
-            for role, expected in [
-                (["static", [declaration], [], []], "producer role"),
-                (["contract", [declaration], [wrong_witness], []], "completeness"),
-                (["contract", [["runtime_surface", [["GET", "/x"], 200]]], [], []], "evidence rows"),
-            ]:
-                with self.subTest(expected=expected), self.assertRaisesRegex(WorkerFailure, expected):
-                    worker.request(["judge-parity", 1000, scope, static, runtime, role, [], []])
+            contract_plug = root / "plug_contract.py"
+            contract_plug.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "req = json.load(sys.stdin)\n"
+                "out = {\n"
+                "  'format': 'capcov-evidence/v2',\n"
+                "  'producer': req['producer'],\n"
+                "  'binding': req['binding'],\n"
+                "  'facts': [{'rel': 'declared_surface', 'args': [['http', 'GET', '/health'], 'api.json', '/paths/~1health/get']}],\n"
+                "  'closed': [{'rel': 'declared_surface', 'scope_args': req['scope_args'], 'predicate': 'openapi-inventory/v2'}],\n"
+                "  'unresolved': [],\n"
+                "}\n"
+                "sys.stdout.write(json.dumps(out))\n",
+                encoding="utf-8",
+            )
+            contract_plug.chmod(0o700)
 
-    def test_judge_parity_budget_and_declared_collisions(self):
-        static = ["static", [], [["static_surface", ["source"], "go-query-inventory/v1"]], []]
-        runtime_scope = ["run", "http", "localhost", 80]
-        runtime = ["observe", [], [["runtime_surface", runtime_scope, "har-capture-inventory/v1"]], []]
-        contract = ["contract", [], [["declared_surface", ["source", "policy"], "openapi-path-inventory/v1"]], []]
-        scope = [["source"], runtime_scope, ["source", "policy"]]
-        args = [scope, static, runtime, contract, [], []]
-        with Worker() as worker:
-            original = worker.process
-            with self.assertRaisesRegex(WorkerFailure, "inference"):
-                worker.request(["judge-parity", 0, *args])
-            self.assertIsNotNone(original.poll())
-            self.assertIsNone(worker.process)
-            self.assertEqual(worker.request(["judge-parity", 1000, *args])[0], "pass")
-            self.assertIsNotNone(worker.process)
+            har_bytes = evidence.canonical({
+                "log": {"entries": [{"request": {"method": "GET", "url": "http://127.0.0.1:8080/health"}, "response": {"status": 200}}]}
+            })
+            (root / "run.har").write_bytes(har_bytes)
 
-            with self.assertRaisesRegex(WorkerFailure, "inference"):
-                worker.request(["judge-parity", 1, *args])
-            self.assertIsNone(worker.process)
-            self.assertEqual(worker.request(["judge-parity", 1000, *args])[0], "pass")
+            cfg_path = root / "capcov.toml"
+            cfg_path.write_text(
+                '[capcov]\nsource = "src"\nsource_patterns = ["*.py"]\n'
+                '[plugins.static]\nname = "ext-static"\nversion = "1.0.0"\npath = "plug_static.py"\n'
+                f'sha256 = "{evidence.digest(static_plug.read_bytes())}"\n'
+                '[plugins.contract]\nname = "ext-contract"\nversion = "1.0.0"\npath = "plug_contract.py"\n'
+                f'sha256 = "{evidence.digest(contract_plug.read_bytes())}"\n'
+                '[contract]\n'
+                '[observe]\norigin = "http://127.0.0.1:8080"\ncomplete = true\n'
+                f'recorded_sha256 = "{evidence.digest(har_bytes)}"\nrecorded_source_sha256 = "{src_sha}"\n',
+                encoding="utf-8",
+            )
+            work = root / "work"
+            _cli(cfg_path, work, "discover")
+            _cli(cfg_path, work, "observe", "--har", root / "run.har")
+            gate = _cli(cfg_path, work, "gate", status=0)
+            self.assertEqual(gate["verdict"], "pass")
+            self.assertEqual(gate["findings"][0]["statuses"], ["present", "present", "present"])
 
-            dup_contract = [
-                "contract",
-                [
-                    ["declared_surface", [["GET", "/x/{id}"], "api.json", "/paths/~1x~1{id}/get"]],
-                    ["declared_surface", [["GET", "/x/{alt}"], "api.json", "/paths/~1x~1{alt}/get"]],
-                ],
-                [["declared_surface", ["source", "policy"], "openapi-path-inventory/v1"]],
-                [],
-            ]
-            verdict, _, _, blind = worker.request(["judge-parity", 1000, scope, static, runtime, dup_contract, [], []])
-            self.assertEqual(verdict, "fail")
-            self.assertIn(["colliding-declared-surfaces", ["GET", "/x/{param}"]], blind)
+            # Tampered observe.json -> operational failure status 2
+            obs_file = work / "observe.json"
+            tampered = evidence.parse(obs_file.read_bytes())
+            tampered["facts"] = []
+            evidence.write_canonical(obs_file, tampered)
+            self.assertIn("authentication failed", _cli(cfg_path, work, "gate", status=2)["operational_failure"])
 
-    def test_worker_handles_oversized_and_truncated_frames_cleanly(self):
-        executable = os.environ.get("CAPCOV_WORKER", "capcov-worker")
-        oversized = b'["echo","' + b"a" * 1_048_600 + b'"]\n'
-        followup = b'["echo","recovered"]\n'
-        run = subprocess.run(
-            [executable], input=oversized + followup, capture_output=True, timeout=5,
-        )
-        self.assertEqual(run.returncode, 0, run.stderr.decode())
-        lines = [json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual(lines[0][0], "error")
-        self.assertIn("limit", lines[0][1])
-        self.assertEqual(lines[1], ["ok", "recovered"])
+            # Symlinked config -> operational failure status 2
+            sym_cfg = root / "sym.toml"
+            sym_cfg.symlink_to(cfg_path)
+            self.assertIn("symlink", _cli(sym_cfg, work, "check", status=2)["operational_failure"])
 
-        truncated = subprocess.run(
-            [executable], input=b'["echo"', capture_output=True, timeout=5,
-        )
-        self.assertEqual(truncated.returncode, 0, truncated.stderr.decode())
-        self.assertEqual(json.loads(truncated.stdout), ["error", "truncated worker frame"])
 
-    def test_worker_rejects_malformed_inputs_without_stdout_corruption(self):
-        static_scope = ["source"]
-        runtime_scope = ["run", "http", "localhost", 80]
-        contract_scope = ["source", "policy"]
-        static = ["static", [], [["static_surface", static_scope, "go-query-inventory/v1"]], []]
-        runtime = ["observe", [], [["runtime_surface", runtime_scope, "har-capture-inventory/v1"]], []]
-        contract = ["contract", [], [["declared_surface", contract_scope, "openapi-path-inventory/v1"]], []]
-        judge_scope = [static_scope, runtime_scope]
-        parity_scope = [static_scope, runtime_scope, contract_scope]
-
-        malformed_requests = [
-            ("8-arg-judge", ["judge", 1000, judge_scope, static, runtime, [], [], []]),
-            ("9-arg-judge-parity", ["judge-parity", 1000, parity_scope, static, runtime, contract, [], [], []]),
-            ("judge-bad-target-item", ["judge", 1000, judge_scope, static, runtime, ["bad"], []]),
-            ("judge-targets-not-list", ["judge", 1000, judge_scope, static, runtime, "not-a-list", []]),
-            ("parity-bad-target-item", ["judge-parity", 1000, parity_scope, static, runtime, contract, ["bad"], []]),
-            ("parity-targets-not-list", ["judge-parity", 1000, parity_scope, static, runtime, contract, "not-a-list", []]),
-            ("judge-bad-exemption-item", ["judge", 1000, judge_scope, static, runtime, [], ["bad"]]),
-            ("judge-bad-exemption-cell", ["judge", 1000, judge_scope, static, runtime, [], [[["GET", "/x"], "bogus", "r"]]]),
-            ("parity-bad-exemption-item", ["judge-parity", 1000, parity_scope, static, runtime, contract, [], ["bad"]]),
-            ("parity-bad-exemption-status", [
-                "judge-parity", 1000, parity_scope, static, runtime, contract, [],
-                [[["GET", "/x"], ["present", "bogus", "absent"], "r"]],
-            ]),
-            ("judge-bad-scope", ["judge", 1000, ["only-one"], static, runtime, [], []]),
-            ("parity-bad-scope", ["judge-parity", 1000, ["only-one"], static, runtime, contract, [], []]),
-            ("judge-non-list-blind", ["judge", 1000, judge_scope, ["static", [], [], 123], runtime, [], []]),
-            ("parity-non-list-blind", ["judge-parity", 1000, parity_scope, ["static", [], [], 123], runtime, contract, [], []]),
-        ]
-        with Worker() as worker:
-            for name, payload in malformed_requests:
-                with self.subTest(case=name):
-                    with self.assertRaises(WorkerFailure):
-                        worker.request(payload)
-                    self.assertEqual(worker.request(["echo", "recovered"]), "recovered")
-
-        executable = os.environ.get("CAPCOV_WORKER", "capcov-worker")
-        raw_input = evidence.canonical(["judge", 1000, judge_scope, static, runtime, ["bad"], []]) + b"\n"
-        run = subprocess.run([executable], input=raw_input, capture_output=True, timeout=5)
-        self.assertEqual(run.returncode, 0, run.stderr.decode())
-        self.assertNotIn(b"partial function", run.stdout)
-        self.assertNotIn(b"track", run.stdout)
-        lines = run.stdout.splitlines()
-        self.assertEqual(len(lines), 1)
-        reply = json.loads(lines[0])
-        self.assertEqual(reply[0], "error")
-        self.assertIsInstance(reply[1], str)
+if __name__ == "__main__":
+    unittest.main()

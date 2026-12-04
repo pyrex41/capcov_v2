@@ -1,0 +1,43 @@
+[capcov]
+source = "."
+
+[[adapters]]
+name = "treesitter-routes"
+language = "go"
+globs = ["*.go", "go.mod"]
+query = '''
+(call_expression
+  function: (identifier) @fn (#eq? @fn "route")
+  arguments: (argument_list (interpreted_string_literal) @path . (identifier) @handler))
+'''
+
+[runtime]
+build = ["go", "build", "-o", "{binary}", "."]
+serve = ["{binary}"]
+ready_path = "/notes"
+ready_timeout_seconds = 10.0
+
+[observe]
+origin = "http://127.0.0.1:18431"
+complete = true
+recorded_sha256 = "18996ac2edad63e9855692ac9540862bfefb80b225c4c778931eb7b63b8ebef8"
+recorded_source_sha256 = "eedf6c82698b6b7ee1fe64aaa4ecaf3aad22785e33cc1fea66c6d5f3722f5b11"
+
+[replay.journeys.create-and-archive]
+description = "Create a note, capture its dynamic id, archive it, and assert archived state persists"
+steps = [
+  { method = "POST", path = "/notes", request_json = { title = "ship it" }, status = 201, json = { "/title" = "ship it", "/archived" = false }, json_predicates = { "/id" = { exists = true, type = "string", min_length = 1 } }, capture = { id = { json = "/id" } } },
+  { method = "POST", path = "/notes/{id}/archive", status = 200, json = { "/archived" = true } },
+  { method = "GET", path = "/notes", status = 200, json = { "/0/title" = "ship it", "/0/archived" = true } },
+]
+
+[vectors.archive-missing]
+method = "POST"
+path = "/notes/missing-note/archive"
+status = 404
+
+[vectors.create-empty-title]
+method = "POST"
+path = "/notes"
+request_json = { title = "" }
+status = 400
