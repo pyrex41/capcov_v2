@@ -1,16 +1,18 @@
 # CapCov
 
-**Which of your API routes did your tests actually hit?**
+**An evidence framework for reverse-engineering and porting software.**
 
-CapCov compares the routes your service registers with the HTTP requests your tests recorded. If your notes API registers an archive route and your tests only list and create notes, CapCov points to the archive handler, shows that no request matched it, and can fail CI for that gap.
+Before replacing a service, you need to know what the old one does, which behaviors the port must preserve, and where you're still guessing. CapCov brings source findings, traffic recordings, and explicit behavior checks together so you can answer those questions with evidence.
 
 ```text
-Source code ── discover ──┐
-                         ├── compare ── report / CI verdict
-HTTP traffic ── observe ──┘
+Existing system ── discover and observe ── evidence and gaps
+Evidence ── choose what to preserve ── replay checks and contracts
+Port ── run those checks ── report differences and unknowns
 ```
 
-**[Start with the notes API →](docs/guide.md)** The walkthrough uses a checked-in recording. No service to start.
+**[Start with the notes API →](docs/guide.md)** Find a behavior the recording missed, then see how to turn it into a check for a port. The first step uses a checked-in recording; there's no service to start.
+
+The current workflow focuses on HTTP services. CapCov helps you discover routes and compare them with recorded traffic or OpenAPI, then check selected responses and SQLite effects on a replacement. You decide which behaviors to preserve or intentionally change and write those expectations down. CapCov reports what the evidence supports; it doesn't generate the port or infer a complete specification.
 
 - [Set up your service](docs/setup.md): discover routes, capture traffic, and gate your CI run.
 - [How it works](docs/how-it-works.md): follow one route from evidence to verdict, and see when missing traffic means “unknown.”

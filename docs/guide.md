@@ -1,6 +1,6 @@
-# Find an uncovered route
+# Learn what a port needs to preserve
 
-The example is a notes API. It has three routes, but its end-to-end test only lists and creates notes. You'll use CapCov to find what's missing and see why the CI gate fails.
+Imagine replacing a notes API. Its end-to-end test lists and creates notes. Is that everything a replacement needs to support? You'll compare the existing service's source and traffic, find a missing observation, and see how that becomes a test for the port.
 
 From the checkout root, run the commands below with [Nix](https://nixos.org/download/) and flakes enabled, on macOS ARM64 or Linux x86-64. The example uses a checked-in HAR (an HTTP traffic recording), so you don't need to start the API.
 
@@ -45,13 +45,19 @@ Now ask the same question as CI:
 nix run . -- --config "$config" --work "$work" gate
 ```
 
-Expect `"verdict":"fail"` and exit status `1`. To cover the gap, extend the end-to-end test to send a request such as `POST /notes/1/archive`, then capture a new run. To verify that the note really was archived, add a [replay assertion](checks.md#replay-an-http-request).
+Expect `"verdict":"fail"` and exit status `1`. That's a gap in what you've verified about the old service. It doesn't tell you whether archive works or what the port should do.
 
 ## Why missing traffic can mean two things
 
 In a complete recording, no archive request means the scenario didn't exercise the route. In a partial recording, a missing request tells you less: it might simply have gone unrecorded. CapCov reports `unresolved` in that case instead of `static_only`. The same distinction applies to routes missing from discovery.
 
 Your work directory keeps the evidence for one run. Reuse it within that run; start a fresh one for a new capture or changed inputs.
+
+## Turn the gap into a porting check
+
+1. **Investigate the old service.** Seed a known note, exercise `POST /notes/1/archive`, and inspect the response and what changed. Record the new scenario if you want it counted in coverage.
+2. **Write down the behavior you intend to preserve.** For example, if callers rely on a `200` and the note being archived, add a [replay case](checks.md#replay-an-http-request) for the response and a [SQLite assertion](checks.md#verify-a-sqlite-change) if the replacement should preserve that database effect. If the port changes storage, prefer a check on an observable API effect. An incumbent bug you intend to fix belongs in an explicit new expectation.
+3. **Run the same expectations against the replacement.** Start it with an equivalent fixture and collect evidence in a fresh work directory for that implementation. CapCov checks the port against the expectations you supplied. It does not compare two work directories or establish equivalence outside the cases you checked.
 
 Next: [set up CapCov on your service](setup.md), or read [how it works](how-it-works.md) for the decision rules and what a pass proves.
 
