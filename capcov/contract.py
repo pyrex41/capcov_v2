@@ -17,7 +17,7 @@ def config(spec):
     document = evidence.source_file(spec["document"])
     prefix = spec.get("prefix", "")
     if prefix:
-        surface("GET", prefix)
+        _, prefix = surface("GET", prefix)
         if prefix.endswith("/"):
             raise ValueError("OpenAPI prefix must omit its trailing slash")
     elif prefix != "":

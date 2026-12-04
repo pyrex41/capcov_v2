@@ -161,6 +161,9 @@ def _direct_dispatch(load, owners):
     return isinstance(parent, ast.Call) and parent.func is lookup
 
 
+LITERAL_CONFIG = (ast.Dict, ast.List, ast.Tuple, ast.Set, ast.Constant)
+
+
 def _unstable_config(variable, bindings, loads, owners):
     assigned = bindings[variable]
     if assigned:
@@ -168,10 +171,15 @@ def _unstable_config(variable, bindings, loads, owners):
         if len(assigned) != 1 or not isinstance(node, (ast.Name, ast.alias)):
             return True
         owner = owners[node]
-        if not isinstance(owners.get(owner), ast.Module) or (
-            isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Store)
-        ):
+        if not isinstance(owners.get(owner), ast.Module):
             return True
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Store) or not isinstance(owner, (ast.Assign, ast.AnnAssign)):
+                return True
+            if isinstance(owner, ast.Assign) and len(owner.targets) != 1:
+                return True
+            if isinstance(owner.value, LITERAL_CONFIG):
+                return True
     return any(
         not isinstance(owners[node], ast.Subscript) or owners[node].value is not node
         or not isinstance(owners[node].ctx, ast.Load)

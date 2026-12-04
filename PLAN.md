@@ -29,6 +29,5 @@ The first release delivers `discover → observe → check → gate → explain`
 
 ## References
 
-- [Architecture and producer sketches](dump.md). The draft contains competing envelope shapes and worker transports. Resolve those during interface design.
 - [Fork Go/HAR fixture](../capcov/examples/go-har), [claim packs](../capcov/specs/claims), and [Shen runtime notes](../capcov/docs/history/shen-runtime-choice.md).
 - [Shen/JIT upstream](https://github.com/tizoc/shen-jit).

@@ -1,10 +1,12 @@
 """Tree-sitter route discovery and HAR observation."""
 
+from glob import translate
 from pathlib import Path, PurePosixPath
+import re
 from urllib.parse import urlsplit
 
 from .evidence import parse, producer_identity
-from .http import origin, surface
+from .http import normalize_ignore_pattern, origin, surface
 
 CODE = Path(__file__).read_bytes()
 STATIC = producer_identity("static", "treesitter-go-routes", CODE)
@@ -90,6 +92,64 @@ def _discover_profile(files, adapter, locations):
     return facts, blind
 
 
+def _go_forwarding_calls(root):
+    if root.has_error:
+        return set()
+    declarations = [node for node in root.named_children if node.type == "import_declaration"]
+    imports = [
+        spec for declaration in declarations
+        for node in declaration.named_children
+        for spec in (node.named_children if node.type == "import_spec_list" else [node])
+        if spec.type == "import_spec"
+    ]
+    if not any(
+        spec.child_by_field_name("path").text in {b'"net/http"', b"`net/http`"}
+        and (spec.child_by_field_name("name") is None or spec.child_by_field_name("name").text == b"http")
+        for spec in imports
+    ):
+        return set()
+
+    skipped = set()
+    for function in root.named_children:
+        if function.type != "function_declaration" or function.child_by_field_name("name").text != b"route":
+            continue
+        body = function.child_by_field_name("body")
+        if body is None or function.child_by_field_name("type_parameters") is not None:
+            continue
+        params = [
+            node for node in function.child_by_field_name("parameters").named_children
+            if node.type != "comment"
+        ]
+        if any(param.type != "parameter_declaration" for param in params):
+            continue
+        names = [name.text for param in params for name in param.children_by_field_name("name")]
+        if len(names) != 2 or len(set(names)) != 2 or set(names) & {b"http", b"_"}:
+            continue
+        if function.child_by_field_name("result") is not None:
+            continue
+        statements = next((node for node in body.named_children if node.type == "statement_list"), None)
+        if statements is None:
+            continue
+        first = next((node for node in statements.named_children if node.type != "comment"), None)
+        # The first direct statement cannot see locally reassigned parameters or a shadowed import.
+        if first is None or first.type != "expression_statement":
+            continue
+        call = first.named_child(0)
+        if call.type != "call_expression":
+            continue
+        target = call.child_by_field_name("function")
+        if target.type != "selector_expression" or (
+            target.child_by_field_name("operand").type != "identifier"
+            or target.child_by_field_name("operand").text != b"http"
+            or target.child_by_field_name("field").text not in {b"Handle", b"HandleFunc"}
+        ):
+            continue
+        args = [arg for arg in call.child_by_field_name("arguments").named_children if arg.type != "comment"]
+        if [arg.text for arg in args] == names and all(arg.type == "identifier" for arg in args):
+            skipped.add(call.id)
+    return skipped
+
+
 def _discover_go(files, adapter, locations):
     from tree_sitter import Language, Parser, Query, QueryCursor
     import tree_sitter_go
@@ -112,7 +172,7 @@ def _discover_go(files, adapter, locations):
         root = parser.parse(data).root_node
         if root.has_error:
             blind.append(["go-parse-error", name, 1])
-        captured = set()
+        captured = _go_forwarding_calls(root)
         for _, captures in QueryCursor(query).matches(root):
             paths, handlers = captures.get("path", []), captures.get("handler", [])
             if len(paths) != 1 or len(handlers) != 1:
@@ -135,13 +195,6 @@ def _discover_go(files, adapter, locations):
                 continue
             add_route(facts, locations, identity, handlers[0], name, node.start_point.row + 1)
         for route in QueryCursor(calls).captures(root).get("route", []):
-            # The reference's route wrapper forwards its own pattern to net/http.
-            # Only accept that forwarding call inside the named wrapper.
-            function = route.parent
-            while function is not None and function.type != "function_declaration":
-                function = function.parent
-            if function is not None and function.child_by_field_name("name").text == b"route":
-                continue
             if route.id not in captured:
                 blind.append(["unclassified-route-call", name, route.start_point.row + 1])
     if not any(name.endswith(".go") for name in files):
@@ -149,7 +202,15 @@ def _discover_go(files, adapter, locations):
     return facts, blind
 
 
-def observe(data, expected_origin):
+def observe(data, expected_origin, *, ignore_paths=(), ignore_statuses=()):
+    ignored = []
+    for pattern in ignore_paths:
+        pattern = normalize_ignore_pattern(pattern)
+        patterns = [pattern]
+        if pattern.endswith("/**"):
+            # Include the subtree root, in addition to its descendants.
+            patterns.append(pattern[:-3] or "/")
+        ignored.extend(re.compile(translate(p, recursive=True, include_hidden=True, seps="/")) for p in patterns)
     har = parse(data)
     entries = har["log"]["entries"]
     if not isinstance(entries, list):
@@ -163,11 +224,19 @@ def observe(data, expected_origin):
                 raise ValueError("HAR URL must be a string")
             if origin(url) != expected_origin:
                 continue
+            method_and_path = surface(request["method"], urlsplit(url).path or "/")
+            if any(pattern.fullmatch(method_and_path[1]) for pattern in ignored):
+                continue
             status = response["status"]
-            if type(status) is not int or not 200 <= status < 400:
+            if type(status) is not int:
                 blind.append(["unsuccessful-har-response", None, None])
                 continue
-            facts.append([surface(request["method"], urlsplit(url).path or "/"), status])
+            if status in ignore_statuses:
+                continue
+            if not 200 <= status < 400:
+                blind.append(["unsuccessful-har-response", None, None])
+                continue
+            facts.append([method_and_path, status])
         except (KeyError, TypeError, ValueError):
             blind.append(["unclassified-har-entry", None, None])
     return facts, blind

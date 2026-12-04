@@ -4,7 +4,7 @@ import argparse
 import fcntl
 import hmac
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
 import stat
 import subprocess
@@ -12,18 +12,27 @@ import sys
 import tempfile
 import tomllib
 
-from . import contract, environment, evidence, outcomes, plugin, producers, replay, scip
+from . import commands, contract, environment, evidence, outcomes, plugin, producers, replay, scip
 from .http import origin, shape, surface
 from .worker import Worker, WorkerFailure
 
 
-def write(path, value):
+def write(path, value, *, durable=False):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
             output.write(evidence.canonical(value) + b"\n")
+            if durable:
+                output.flush()
+                os.fsync(output.fileno())
             output.close()
             temporary.replace(path)
+            if durable:
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -34,14 +43,15 @@ def mac(key, ticket):
 
 def local_key(path, create):
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
-    if create:
-        try:
-            descriptor = os.open(path, flags | os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(secrets.token_bytes(32))
+    if create and not path.exists():
+        with tempfile.NamedTemporaryFile(dir=path.parent) as output:
+            output.write(secrets.token_bytes(32))
+            output.flush()
+            os.fsync(output.fileno())
+            try:
+                os.link(output.name, path)
+            except FileExistsError:
+                pass
     with os.fdopen(os.open(path, flags | os.O_RDONLY), "rb") as stream:
         entry = os.fstat(stream.fileno())
         if (not stat.S_ISREG(entry.st_mode) or entry.st_mode & 0o077
@@ -81,9 +91,23 @@ def project(path):
     if openapi is not None:
         required_files.add(openapi[0])
     source_id, files = evidence.snapshot(root, patterns, required_files)
-    expected_origin = origin(config["observe"]["origin"])
+    observe_spec = config["observe"]
+    expected_origin = origin(observe_spec["origin"])
+    ignore_paths = observe_spec.get("ignore_paths", [])
+    if not isinstance(ignore_paths, list) or any(
+        not isinstance(p, str) or not p or not p.startswith("/") or p.startswith("//")
+        or ".." in PurePosixPath(p).parts or any(c in p for c in "\r\n\0")
+        for p in ignore_paths
+    ):
+        raise ValueError("observe.ignore_paths must be a list of path patterns starting with '/'")
+    ignore_statuses = observe_spec.get("ignore_statuses", [])
+    if not isinstance(ignore_statuses, list) or any(
+        type(s) is not int or not 400 <= s <= 599
+        for s in ignore_statuses
+    ):
+        raise ValueError("observe.ignore_statuses must be a list of 4xx/5xx HTTP status integers")
     return (config, evidence.digest(config_bytes), adapters, root, patterns, source_id, files,
-            expected_origin, openapi, recovery, sorted(required_files))
+            expected_origin, ignore_paths, ignore_statuses, openapi, recovery, sorted(required_files))
 
 
 def capture(args, config, source_id):
@@ -93,14 +117,11 @@ def capture(args, config, source_id):
         with tempfile.TemporaryDirectory() as temp:
             har = Path(temp) / "run.har"
             try:
-                subprocess.run(
-                    args.capture, check=True, env={**os.environ, "CAPCOV_HAR": str(har)},
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
-                )
+                status = commands.run(args.capture, env={**os.environ, "CAPCOV_HAR": str(har)})
             except subprocess.TimeoutExpired as exc:
                 raise ValueError("capture command timed out") from exc
-            except subprocess.CalledProcessError as exc:
-                raise ValueError(f"capture command exited with status {exc.returncode}") from exc
+            if status:
+                raise ValueError(f"capture command exited with status {status}")
             return har.read_bytes()
     if not args.har:
         raise ValueError("observe requires --har or --capture")
@@ -125,13 +146,16 @@ def run(args):
     if directory.st_uid != os.geteuid() or directory.st_mode & 0o022:
         raise ValueError("work directory must be owned by the current user and protected from other writers")
     with (args.work / "lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("another CapCov command is using this work directory") from exc
         return run_locked(args)
 
 
 def run_locked(args):
     (config, policy, adapters, root, patterns, source_id, files, expected_origin,
-     openapi, recovery, required_files) = project(args.config)
+     ignore_paths, ignore_statuses, openapi, recovery, required_files) = project(args.config)
     work = args.work
     ticket_path = work / "run.json"
 
@@ -170,7 +194,7 @@ def run_locked(args):
         }
         if required_files:
             binding["source_files"] = required_files
-        write(ticket_path, {"binding": binding, "authentication": mac(key, binding)})
+        write(ticket_path, {"binding": binding, "authentication": mac(key, binding)}, durable=True)
     ticket = evidence.parse(ticket_path.read_bytes())
     binding = ticket["binding"]
     if not hmac.compare_digest(ticket["authentication"], mac(key, binding)):
@@ -199,7 +223,10 @@ def run_locked(args):
             facts, closed, blind = body["facts"], body["closed"], body["unresolved"]
         else:
             rows, blind = (producers.discover(files, adapters) if role == "static"
-                           else producers.observe(har, expected_origin))
+                           else producers.observe(
+                               har, expected_origin,
+                               ignore_paths=ignore_paths, ignore_statuses=ignore_statuses,
+                           ))
             facts = [{"rel": relation, "args": row} for row in rows]
             closed = [{"rel": relation, "scope_args": scope, "predicate": witness}] if complete and not blind else []
         evidence.validate_rows(role, facts, closed, blind)
@@ -239,28 +266,53 @@ def run_locked(args):
     checks = {}
     if outcome_spec is not None:
         checks["outcomes"] = (
+            outcomes.ISSUER, outcomes.RELATION, outcomes.PREDICATE,
             outcomes.judge, outcome_spec,
-            lambda: outcomes.collect(outcome_spec, args.config.resolve().parent),
+            lambda: outcomes.collect(outcome_spec, args.config.resolve().parent, binding),
         )
     if "replay" in config:
         replay_cases = replay.cases(config["replay"])
         checks["replay"] = (
-            replay.judge, replay_cases, lambda: replay.collect(replay_cases, expected_origin, args.config.resolve().parent),
+            replay.ISSUER, replay.RELATION, replay.PREDICATE,
+            replay.judge, replay_cases,
+            lambda: replay.collect(replay_cases, expected_origin, args.config.resolve().parent, binding),
         )
     if args.command in {"outcomes", "replay"}:
         name = args.command
         if name not in checks:
             raise ValueError(f"configure {name} before collecting evidence")
-        judge, spec, collect = checks[name]
+        issuer, relation, predicate, judge, spec, collect = checks[name]
         destination = work / f"{name}.json"
         if destination.exists():
             raise ValueError(f"{name} evidence already published, use a new run directory")
+        attempt = work / "replay-attempt.json"
+        if name == "replay" and attempt.exists():
+            raise ValueError("previous replay did not publish evidence; reset the fixture and use a new run directory")
         verify_inputs()
-        receipt = {"binding": binding, "kind": name, **collect()}
+        if name == "replay":
+            write(attempt, {"run_id": binding["run_id"]}, durable=True)
+        collected = collect()
+        facts = collected["facts"]
+        closed = collected["closed"]
+        unresolved = collected["unresolved"]
+        evidence.validate_rows(name, facts, closed, unresolved)
+        expected_closed = [{
+            "rel": relation,
+            "scope_args": [binding["run_id"], binding["policy_sha256"]],
+            "predicate": predicate,
+        }]
+        if closed and closed != expected_closed:
+            raise ValueError("producer asserted unauthorized completeness")
         verify_inputs()
-        write(destination, {"receipt": receipt, "authentication": mac(key, receipt)})
-        report = judge(spec, receipt)
-        return {**report, "binding": binding}, int(report["verdict"] != "pass")
+        envelope = evidence.seal(
+            key, issuer, binding, artifact_sha256=collected["artifact_sha256"],
+            facts=facts, closed=closed, unresolved=unresolved,
+        )
+        report = judge(spec, envelope)
+        result = {**report, "binding": binding}
+        evidence.canonical(result)
+        write(destination, envelope, durable=name == "replay")
+        return result, int(report["verdict"] != "pass")
 
     scip_spec = config.get("scip")
     scip_report = None
@@ -285,21 +337,52 @@ def run_locked(args):
                 scip_spec, args.config.parent, source_id, files, locations,
                 [row["args"] for row in envelope["facts"]],
             )
+    worker_checks = []
+    scip_result = None
+    if scip_report is not None:
+        gaps = [
+            {"surface": f"{method} {path}", **row}
+            for (method, path), rows in handler_resolution.items()
+            for row in rows if "unresolved" in row
+        ]
+        scip_result = {**scip_report, "unresolved": gaps}
+        worker_checks.append(["scip", "fail" if gaps else "pass"])
+    env_report = None
+    if recovery:
+        env_report = environment.recover(recovery, files)
+        worker_checks.append(["environment", env_report["verdict"]])
+    aux_reports = {}
+    for name, (issuer, relation, predicate, judge, spec, _) in checks.items():
+        envelope = None
+        destination = work / f"{name}.json"
+        if destination.exists():
+            envelope = evidence.verify(destination.read_bytes(), key, [issuer], binding)
+            evidence.validate_rows(name, envelope["facts"], envelope["closed"], envelope["unresolved"])
+            expected_closed = [{
+                "rel": relation,
+                "scope_args": [binding["run_id"], binding["policy_sha256"]],
+                "predicate": predicate,
+            }]
+            if envelope["closed"] and envelope["closed"] != expected_closed:
+                raise ValueError(f"{name} completeness witness scope mismatch")
+        aux_report = judge(spec, envelope)
+        aux_reports[name] = aux_report
+        worker_checks.append([name, aux_report["verdict"]])
     targets = [surface(*row.split(" ", 1), template=True) for row in config.get("targets", [])]
     exemptions = [
         [surface(*row["surface"].split(" ", 1), template=True), row["cell"], row["reason"]]
         for row in config.get("exemptions", [])
     ]
-    if len({(tuple(target), cell) for target, cell, _ in exemptions}) != len(exemptions):
+    if len({(tuple(shape(target)), cell) for target, cell, _ in exemptions}) != len(exemptions):
         raise ValueError("duplicate exemption")
     for _, cell, reason in exemptions:
         if cell not in {"static_only", "runtime_only", "neither"} or not isinstance(reason, str) or not reason.strip():
             raise ValueError("exemptions require a gap cell and reason")
     if openapi is None:
-        request = ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions]
+        request = ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions, worker_checks]
     else:
         request = ["judge-parity", 100_000, [static_scope, runtime_scope, contract_scope],
-                   *admitted, targets, contract.exemptions(config["contract"])]
+                   *admitted, targets, contract.exemptions(config["contract"]), worker_checks]
     with Worker() as worker:
         verdict, findings, obsolete, blind = worker.request(request)
     if openapi is not None:
@@ -312,11 +395,11 @@ def run_locked(args):
             for (method, path), cell, static, runtime, sc, rc, exemption in findings
         ]
     if args.command == "explain" and args.surface is not None:
-        requested = args.surface
-        if openapi is not None:
-            method, path = shape(surface(*requested.split(" ", 1), template=True))
-            requested = f"{method} {path}"
-        findings = [finding for finding in findings if finding["surface"] == requested]
+        requested = shape(surface(*args.surface.split(" ", 1), template=True))
+        findings = [
+            finding for finding in findings
+            if shape(finding["surface"].split(" ", 1)) == requested
+        ]
     result = {
         "verdict": verdict,
         "binding": binding,
@@ -325,13 +408,8 @@ def run_locked(args):
         "obsolete_exemptions": obsolete,
         "unresolved": blind,
     }
-    if scip_report is not None:
-        gaps = [
-            {"surface": f"{method} {path}", **row}
-            for (method, path), rows in handler_resolution.items()
-            for row in rows if "unresolved" in row
-        ]
-        result["scip"] = {**scip_report, "unresolved": gaps}
+    if scip_result is not None:
+        result["scip"] = scip_result
         for finding in result["findings"]:
             method, path = finding["surface"].split(" ", 1)
             if openapi is None:
@@ -341,37 +419,19 @@ def run_locked(args):
                     row for spelling in sorted({tuple(row[0]) for row in finding["discovered"]["support"]})
                     for row in handler_resolution.get(spelling, [])
                 ]
-        if gaps:
-            result["verdict"] = "fail"
-    if recovery:
-        report = environment.recover(recovery, files)
-        result["environment"] = report
-        if report["verdict"] != "pass":
-            result["verdict"] = "fail"
+    if env_report is not None:
+        result["environment"] = env_report
         for finding in findings:
             support = (finding["static_support"] if openapi is None else finding["discovered"]["support"])
             handlers = {(handler, file) for _, handler, file, _ in support}
             finding["environment"] = [
-                row for row in report["findings"] if (row["caller"], row["file"]) in handlers
+                row for row in env_report["findings"] if (row["caller"], row["file"]) in handlers
             ]
-    for name, (judge, spec, _) in checks.items():
-        receipt = None
-        destination = work / f"{name}.json"
-        if destination.exists():
-            stored = evidence.parse(destination.read_bytes())
-            receipt = stored["receipt"]
-            if (
-                receipt["binding"] != binding or receipt.get("kind") != name
-                or not hmac.compare_digest(stored["authentication"], mac(key, receipt))
-            ):
-                raise ValueError(f"{name} evidence failed run authentication")
-        result[name] = judge(spec, receipt)
-        if result[name]["verdict"] != "pass":
-            result["verdict"] = "fail"
+    result.update(aux_reports)
     if args.command == "explain" and args.surface is not None and not result["findings"]:
         raise ValueError("surface is outside the judgment universe")
     verify_inputs()
-    return result, int(args.command == "gate" and result["verdict"] == "fail")
+    return result, int(args.command == "gate" and result["verdict"] != "pass")
 
 
 def main():

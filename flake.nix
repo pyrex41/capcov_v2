@@ -85,12 +85,36 @@
           pkgs = nixpkgs.legacyPackages.${system};
           packages = self.packages.${system};
         in {
-          integration = pkgs.runCommand "capcov-integration" {
-            CAPCOV_WORKER = "${packages.worker}/bin/capcov-worker";
-          } ''
-            ${packages.default}/bin/capcov --version
+          integration = pkgs.runCommand "capcov-integration" {} ''
+            capcov=${packages.default}/bin/capcov
+            example=${self}/examples/go-har
+            work=$(mktemp -d)
+            "$capcov" --version
+            "$capcov" --config "$example/capcov.toml" --work "$work" discover
+            "$capcov" --config "$example/capcov.toml" --work "$work" observe --har "$example/e2e/run.har"
+            gate_status=0
+            "$capcov" --config "$example/capcov.toml" --work "$work" gate > gate.json || gate_status=$?
+            if [ "$gate_status" -ne 1 ]; then
+              echo "Expected the reference gate to exit 1, got $gate_status" >&2
+              cat gate.json >&2
+              exit 1
+            fi
+            ${packages.python}/bin/python - <<'PY'
+            import json
+
+            with open("gate.json") as gate:
+                report = json.load(gate)
+            assert report["verdict"] == "fail", report
+            assert {row["surface"]: row["cell"] for row in report["findings"]} == {
+                "GET /notes": "both",
+                "POST /notes": "both",
+                "POST /notes/{id}/archive": "static_only",
+            }, report
+            PY
+
             cd ${self}
-            ${packages.python}/bin/python -m unittest discover -s tests -v
+            CAPCOV_WORKER=${packages.worker}/bin/capcov-worker \
+              ${packages.python}/bin/python -m unittest discover -s tests -v
             touch "$out"
           '';
         });

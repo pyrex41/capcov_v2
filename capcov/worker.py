@@ -22,7 +22,8 @@ class Worker:
     def _start(self):
         try:
             self.process = subprocess.Popen(
-                [self.executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+                [self.executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0,
                 env={name: value for name, value in os.environ.items() if not name.startswith("SHEN_JIT_")},
             )
         except OSError as exc:
@@ -90,5 +91,4 @@ class Worker:
                     raise WorkerFailure("invalid worker response")
         except (OSError, ValueError, WorkerFailure) as exc:
             self.close()
-            self._start()
             raise WorkerFailure(str(exc)) from exc

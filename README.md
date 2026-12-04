@@ -28,7 +28,15 @@ The example's gate exits 1 for the uncovered archive route. `check` and `explain
 
 Set `[capcov].source` to the source root. The Go adapter's `globs` define the files in the evidence snapshot, including build inputs you want bound to the run. The adapter query captures `@path` and `@handler`. The built-in scan recognizes the configured route calls and reports unclassified calls to the `route` helper or direct `http.Handle` and `http.HandleFunc`.
 
-Set `[observe].origin` to the target HTTP origin. The HAR producer uses the method, path, and response status of requests to that origin. Use `complete = true` when the capture command records the full intended observation scope. Set it to `false` for partial captures. This scope covers the captured run at one origin. It says nothing about other runs, deployment modes, or side effects.
+Set `[observe].origin` to the target HTTP origin. The HAR producer uses the method, path, and response status of requests to that origin. Static, contract, and HAR routes share path normalization: unreserved escapes are decoded, encoded reserved characters such as `%3A` remain distinct from their literal spellings, and encoded path separators (`%2F`) and NUL (`%00`) are rejected. Template parameter names do not affect route identity.
+
+The `[observe]` policy accepts two optional fields:
+- `ignore_paths` (e.g., `["/favicon.ico", "/static/**"]`): skips matching paths on the configured origin without recording coverage or blind spots.
+- `ignore_statuses` (integers in `400..599`, e.g., `[400, 401, 403, 404, 422]`): skips expected client/error responses from negative tests without crediting positive `2xx/3xx` route coverage or stripping runtime completeness.
+
+Use `complete = true` when the capture command records the full intended observation scope. Set it to `false` for partial captures. This scope covers the captured run at one origin. It says nothing about other runs, deployment modes, or side effects.
+
+Runtime evidence and reports can contain concrete URL paths from the HAR, including values in route parameters. The built-in HAR producer omits query strings, headers, and bodies. Use test URLs without secrets in path segments when sharing evidence or reports.
 
 For a fresh capture, pass `observe --capture COMMAND ARG …`. The trusted command builds and runs the service under test and writes a new HAR to the path in `CAPCOV_HAR`. Run it from its expected working directory. CapCov checks the source snapshot before invoking the command and again before publishing. The example instead uses a recorded fixture pinned by the HAR digest and its source snapshot digest under `[observe]`.
 
@@ -121,6 +129,12 @@ assertions use JSON pointers, or an empty pointer for the whole JSON value.
 Include only fields suitable for CI logs. CapCov stores the selected values
 and a body digest for JSON assertions. Supply service fixtures and reset state
 before each run so the selected cases receive the intended starting state.
+CapCov records the replay attempt before sending requests. If replay is
+interrupted before publishing evidence, reset the fixture and start in a
+new work directory: the last request may already have changed service state.
+An unresolved result after a mutating request also prevents later cases
+from running. JSON assertions and SQLite synchronization enforce a 1 MiB
+response-body limit; status-only assertions check the response headers.
 
 `gate` requires replay evidence when cases are configured. `explain` shows
 expected and observed values, absent fields, and failed observations.

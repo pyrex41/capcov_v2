@@ -124,11 +124,15 @@ def verify(data, key, producers, binding):
     if envelope["binding"] != binding:
         raise ValueError("source or run binding mismatch")
     artifact = envelope["artifact_sha256"]
-    if envelope["producer"]["class"] == "observe":
+    producer_class = envelope["producer"]["class"]
+    if producer_class in {"observe", "outcomes"}:
         if not isinstance(artifact, str) or not DIGEST.fullmatch(artifact):
-            raise ValueError("runtime evidence requires a capture digest")
-    elif artifact is not None:
-        raise ValueError("static evidence cannot carry a capture digest")
+            raise ValueError("evidence requires a capture digest")
+    elif producer_class in {"static", "contract", "replay"}:
+        if artifact is not None:
+            raise ValueError("evidence cannot carry a capture digest")
+    else:
+        raise ValueError("unsupported producer class")
     for field in ("facts", "closed", "unresolved"):
         rows = envelope[field]
         if not isinstance(rows, list) or rows != _ordered(rows):
@@ -137,6 +141,7 @@ def verify(data, key, producers, binding):
 
 
 def validate_rows(role, facts, closed, unresolved):
+    """Validate evidence and normalize HTTP facts before publication or admission."""
     def relative_file(value):
         return (isinstance(value, str) and bool(value) and not Path(value).is_absolute()
                 and ".." not in Path(value).parts and not any(c in value for c in "\r\n\0"))
@@ -146,24 +151,58 @@ def validate_rows(role, facts, closed, unresolved):
 
     if not all(isinstance(rows, list) for rows in (facts, closed, unresolved)):
         raise ValueError("evidence collections must be arrays")
-    relation = {"static": "static_surface", "observe": "runtime_surface", "contract": "declared_surface"}[role]
-    for row in facts:
-        if not isinstance(row, dict) or set(row) != {"rel", "args"} or row["rel"] != relation:
-            raise ValueError("unauthorized fact relation")
-        match role, row["args"]:
-            case "static", [[method, path], str(handler), filename, line] if (
-                handler.isidentifier() and relative_file(filename) and location(line)
-            ):
-                surface(method, path, template=True)
-            case "contract", [[method, path], filename, str(pointer)] if (
-                relative_file(filename) and pointer.startswith("/paths/")
-                and not re.search(r"~(?![01])", pointer)
-            ):
-                surface(method, path, template=True)
-            case "observe", [[method, path], status] if type(status) is int and 200 <= status < 400:
-                surface(method, path)
-            case _:
-                raise ValueError("invalid fact arguments")
+    if role == "outcomes":
+        exit_count = 0
+        seen_cases = set()
+        for row in facts:
+            if not isinstance(row, dict) or set(row) != {"rel", "args"}:
+                raise ValueError("unauthorized fact relation")
+            match row["rel"], row["args"]:
+                case "command_exit", [code] if type(code) is int:
+                    exit_count += 1
+                case "test_observations", [str(case_id), list(statuses)] if (
+                    case_id and case_id not in seen_cases and statuses
+                    and all(isinstance(status, str) and status in {"passed", "failure", "error", "skipped"}
+                            for status in statuses)
+                ):
+                    seen_cases.add(case_id)
+                case "command_exit" | "test_observations", _:
+                    raise ValueError("invalid fact arguments")
+                case _:
+                    raise ValueError("unauthorized fact relation")
+        if exit_count != 1:
+            raise ValueError("outcomes evidence requires exactly one command_exit fact")
+    elif role == "replay":
+        seen_cases = set()
+        for row in facts:
+            if not isinstance(row, dict) or set(row) != {"rel", "args"} or row["rel"] != "replay_case":
+                raise ValueError("unauthorized fact relation")
+            match row["args"]:
+                case [str(case_name), dict(actual)] if case_name and case_name not in seen_cases:
+                    seen_cases.add(case_name)
+                case _:
+                    raise ValueError("invalid fact arguments")
+    else:
+        relation = {"static": "static_surface", "observe": "runtime_surface", "contract": "declared_surface"}[role]
+        for row in facts:
+            if not isinstance(row, dict) or set(row) != {"rel", "args"} or row["rel"] != relation:
+                raise ValueError("unauthorized fact relation")
+            match role, row["args"]:
+                case "static", [[method, path], str(handler), filename, line] if (
+                    handler.isidentifier() and relative_file(filename) and location(line)
+                ):
+                    identity = surface(method, path, template=True)
+                case "contract", [[method, path], filename, str(pointer)] if (
+                    relative_file(filename) and pointer.startswith("/paths/")
+                    and not re.search(r"~(?![01])", pointer)
+                ):
+                    identity = surface(method, path, template=True)
+                case "observe", [[method, path], status] if type(status) is int and 200 <= status < 400:
+                    identity = surface(method, path)
+                case _:
+                    raise ValueError("invalid fact arguments")
+            if identity != row["args"][0]:
+                row["args"] = [identity, *row["args"][1:]]
     for row in closed:
         if not isinstance(row, dict) or set(row) != {"rel", "scope_args", "predicate"}:
             raise ValueError("invalid completeness fields")
