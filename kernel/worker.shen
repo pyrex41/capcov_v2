@@ -36,13 +36,9 @@
 (define cc.dispatch
   ["echo" Payload] -> ["ok" Payload]
   ["judge" Budget Scope Static Runtime Targets Exemptions] ->
-    (cc.dispatch ["judge" Budget Scope Static Runtime Targets Exemptions []])
-  ["judge" Budget Scope Static Runtime Targets Exemptions Checks] ->
-    (cc.run-budgeted Budget (freeze (cc.judge Scope Static Runtime Targets Exemptions Checks)))
+    (cc.run-budgeted Budget (freeze (cc.judge Scope Static Runtime Targets Exemptions)))
   ["judge-parity" Budget Scope Static Runtime Contract Targets Exemptions] ->
-    (cc.dispatch ["judge-parity" Budget Scope Static Runtime Contract Targets Exemptions []])
-  ["judge-parity" Budget Scope Static Runtime Contract Targets Exemptions Checks] ->
-    (cc.run-budgeted Budget (freeze (cc.judge-parity Scope Static Runtime Contract Targets Exemptions Checks)))
+    (cc.run-budgeted Budget (freeze (cc.judge-parity Scope Static Runtime Contract Targets Exemptions)))
   _ -> (simple-error "unknown worker request"))
 
 (define cc.serve
@@ -59,7 +55,8 @@
 
 (define cc.reply
   [frame-error Message] -> ["error" Message]
-  [ok Request] -> (cc.dispatch Request))
+  [ok Request] -> (cc.dispatch Request)
+  _ -> (simple-error "invalid worker frame"))
 
 (define cc.error-reply
   E -> (trap-error (json.stringify ["error" (error-to-string E)] [])
@@ -89,9 +86,18 @@
   [] true -> false
   [] false -> unknown)
 
+(define cc.status
+  true -> "present"
+  false -> "absent"
+  unknown -> "unknown")
+
 (define cc.lookup
   Index Key -> (let Entry (shen-jit.dict-find Index Key)
                  (if (empty? Entry) [] (tail Entry))))
+
+(define cc.dict-get
+  Dict Key -> (let Entry (shen-jit.dict-find Dict Key)
+                (if (empty? Entry) null (tail Entry))))
 
 (define cc.push
   Index Key Value -> (shen.dict-> Index Key [Value | (cc.lookup Index Key)]))
@@ -148,52 +154,67 @@
                      (do (cc.push Cache Path Info) Info)))
 
 (define cc.shape
-  [M P] Cache -> [M (head (cc.path-info P Cache))])
+  [M P] Cache -> [M (head (cc.path-info P Cache))] where (and (string? M) (string? P))
+  _ _ -> (simple-error "invalid surface"))
 
-(define cc.match-parts
-  [] [] -> true
-  [X | Xs] [Y | Ys] -> (do (cc.step)
-                          (and (or (= X Y) (and (= X param) (not (= Y ""))))
-                               (cc.match-parts Xs Ys)))
-  _ _ -> false)
+(define cc.trie-child
+  Node Key -> (let Entry (shen-jit.dict-find Node Key)
+                (if (empty? Entry)
+                    (let Child (shen.dict 4)
+                      (do (shen.dict-> Node Key Child) Child))
+                    (tail Entry))))
+
+(define cc.trie-insert
+  Node [] Surface -> (cc.push Node leaf Surface)
+  Node [Seg | Rest] Surface -> (do (cc.step) (cc.trie-insert (cc.trie-child Node Seg) Rest Surface)))
 
 (define cc.template-index
   [] _ Index -> Index
   [[M P] | Rest] Cache Index ->
     (let _ (cc.step)
          Parts (head (tail (cc.path-info P Cache)))
-         _ (if (empty? Parts) Index (cc.push Index [M (length Parts)] [[M P] Parts]))
+         _ (if (empty? Parts)
+               Index
+               (cc.trie-insert (cc.trie-child Index [M (length Parts)]) Parts [M P]))
       (cc.template-index Rest Cache Index)))
 
 \\ Matching only needs to distinguish zero, one, or multiple candidates.
-(define cc.template-matches
+(define cc.collect-leaf
+  [] Found -> Found
+  _ [A B] -> [A B]
+  [Surface | Rest] Found -> (cc.collect-leaf Rest [Surface | Found]))
+
+(define cc.trie-match
   _ _ [A B] -> [A B]
-  _ [] Found -> Found
-  Parts [[Surface Pattern] | Rest] Found ->
-    (do (cc.step)
-        (cc.template-matches Parts Rest (if (cc.match-parts Pattern Parts) [Surface | Found] Found))))
+  Node [] Found -> (cc.collect-leaf (reverse (cc.lookup Node leaf)) Found)
+  Node [Y | Ys] Found ->
+    (let _ (cc.step)
+         Literal (cc.dict-get Node Y)
+         Found1 (if (= Literal null) Found (cc.trie-match Literal Ys Found))
+      (if (or (cc.multiple? Found1) (= Y ""))
+          Found1
+          (let Wild (cc.dict-get Node param)
+            (if (= Wild null) Found1 (cc.trie-match Wild Ys Found1))))))
 
 (define cc.match-templates
   [M P] Templates ->
     (let Bytes (shen-jit.string->bytes P)
          Parts (cc.parts Bytes 0 (shen-jit.bytes-length Bytes) [])
-      (cc.template-matches Parts (cc.lookup Templates [M (length Parts)]) [])))
+         Root (cc.dict-get Templates [M (length Parts)])
+      (if (= Root null) [] (cc.trie-match Root Parts []))))
 
 (define cc.attribute
-  [Raw | _] Exact Templates -> (let _ (cc.step)
-                                    Matches (cc.lookup Exact Raw)
-                                 (cc.attribution Raw (if (and (empty? Matches) (> (shen.dict-count Templates) 0))
-                                                         (cc.match-templates Raw Templates)
-                                                         Matches))))
+  [Raw | _] Exact Templates ->
+    (let _ (cc.step)
+         Matches (cc.lookup Exact Raw)
+      (cc.attribution Raw (if (and (empty? Matches) (> (shen.dict-count Templates) 0))
+                              (cc.match-templates Raw Templates)
+                              Matches))))
 
 (define cc.attribution
   Raw [] -> Raw
   _ [Surface] -> Surface
   _ _ -> null)
-
-(define cc.duplicate
-  Xs -> (let Index (cc.index Xs (/. X X))
-          (cc.filter (/. X (cc.multiple? (cc.lookup Index X))) (cc.unique Xs))))
 
 (define cc.multiple?
   [_ _ | _] -> true
@@ -210,47 +231,49 @@
             (do (cc.push Seen X true) (cc.unique-into Xs Seen [X | Rev]))
             (cc.unique-into Xs Seen Rev))))
 
-(define cc.exemptions
-  Rows Cache -> (cc.index (reverse Rows) (/. E [(cc.shape (head E) Cache) (head (tail E))])))
+(define cc.duplicate
+  Xs -> (let Index (cc.index Xs (/. X X))
+          (cc.filter (/. X (cc.multiple? (cc.lookup Index X))) (cc.unique Xs))))
 
-(define cc.exemption
-  Surface Cell Index -> (cc.exemption-reason (cc.lookup Index [Surface Cell])))
+(define cc.some
+  _ [] -> false
+  F [X | Xs] -> (or (F X) (cc.some F Xs)))
 
-(define cc.exemption-reason
-  [[_ _ Reason] | _] -> Reason
-  [] -> null)
+(define cc.filter
+  _ [] -> []
+  F [X | Xs] -> (do (cc.step) (if (F X) [X | (cc.filter F Xs)] (cc.filter F Xs))))
 
-(define cc.finding
-  Surface Static Runtime SC RC Exemptions Cache ->
-    (do (cc.step)
-        (let S (reverse (cc.lookup Static Surface))
-             R (reverse (cc.lookup Runtime Surface))
-             Cell (cc.cell (cc.truth S SC) (cc.truth R RC))
-          [Surface Cell S R SC RC (cc.exemption (cc.shape Surface Cache) Cell Exemptions)])))
+(define cc.every-list?
+  _ [] -> true
+  Pred [X | Xs] -> (do (cc.step) (and (Pred X) (cc.every-list? Pred Xs)))
+  _ _ -> false)
 
-(define cc.blocked
-  [_ "both" | _] -> false
-  [_ ["present" "present" "present"] | _] -> false
-  [_ _ _ _ _ _ null] -> true
-  [_ _ _ _ null] -> true
+(define cc.require-list
+  Pred Xs Msg -> (if (cc.every-list? Pred Xs) true (simple-error Msg)))
+
+(define cc.surface?
+  [M P] -> (and (string? M) (string? P))
   _ -> false)
 
-(define cc.exemption-obsolete?
-  [Surface Cell _] ByShape ByCell Cache StaticClosed RuntimeClosed ->
-    (let Shape (cc.shape Surface Cache)
-      (if (empty? (cc.lookup ByShape Shape))
-          (or (and (= Cell "static_only") StaticClosed)
-              (and (= Cell "runtime_only") RuntimeClosed)
-              (and StaticClosed RuntimeClosed))
-          (and (empty? (cc.lookup ByCell [Shape Cell]))
-               (empty? (cc.lookup ByCell [Shape "unresolved"]))))))
+(define cc.two-way-exemption?
+  [[M P] Cell Reason] ->
+    (and (string? M) (string? P)
+         (element? Cell ["static_only" "runtime_only" "neither" "both"])
+         (string? Reason))
+  _ -> false)
 
-(define cc.obsolete
-  Findings StaticClosed RuntimeClosed Exemptions Cache ->
-    (let ByShape (cc.index Findings (/. F (cc.shape (head F) Cache)))
-         ByCell (cc.index Findings (/. F [(cc.shape (head F) Cache) (head (tail F))]))
-      (cc.filter (/. E (cc.exemption-obsolete? E ByShape ByCell Cache StaticClosed RuntimeClosed))
-                 Exemptions)))
+(define cc.parity-exemption?
+  [[M P] [D S R] Reason] ->
+    (and (string? M) (string? P)
+         (element? D ["present" "absent"])
+         (element? S ["present" "absent"])
+         (element? R ["present" "absent"])
+         (string? Reason))
+  _ -> false)
+
+(define cc.blind-entry?
+  [Kind _ _] -> (string? Kind)
+  _ -> false)
 
 \\ The host authenticates issuers. The kernel grants each role only its own
 \\ relation and its completeness predicate, at the request's exact scope.
@@ -290,52 +313,62 @@
 (define cc.admit
   Role Scope [Role Rows Witnesses Blind] ->
     (do (cc.step)
-        (if (cc.every (/. Row (cc.authorized-row Role Row)) Rows)
-            [(map (/. Row (head (tail Row))) Rows) (cc.closure Role Scope Witnesses Blind) Blind]
-            (simple-error "unauthorized evidence rows")))
+        (cc.require-list (/. Row (cc.authorized-row Role Row)) Rows "unauthorized evidence rows")
+        (cc.require-list (function cc.blind-entry?) Blind "invalid unresolved evidence")
+        [(map (/. Row (head (tail Row))) Rows) (cc.closure Role Scope Witnesses Blind) Blind])
   _ _ _ -> (simple-error "unauthorized producer role"))
 
-(define cc.judge
-  [StaticScope RuntimeScope] Static Runtime Targets Exemptions Checks ->
-    (cc.reconcile (cc.admit "static" StaticScope Static)
-                  (cc.admit "observe" RuntimeScope Runtime) Targets Exemptions Checks))
+(define cc.exemptions
+  Rows Cache -> (cc.index (reverse Rows) (/. E [(cc.shape (head E) Cache) (head (tail E))])))
 
-(define cc.concat-map
-  _ [] -> []
-  F [X | Xs] -> (append (F X) (cc.concat-map F Xs)))
+(define cc.exemption
+  Surface Key Index -> (cc.exemption-reason (cc.lookup Index [Surface Key])))
 
-(define cc.static-collisions
-  SS Cache -> (let Exact (cc.index (cc.duplicate SS) (/. T (cc.shape T Cache)))
-                   Shapes (cc.duplicate (map (/. T (cc.shape T Cache)) SS))
-          (cc.concat-map
-            (/. Shape
-                (let Matches (reverse (cc.lookup Exact Shape))
-                     Targets (if (empty? Matches) [Shape] Matches)
-                  (map (/. Surface ["colliding-static-surfaces" Surface]) Targets)))
-            Shapes)))
+(define cc.exemption-reason
+  [[_ _ Reason] | _] -> Reason
+  [] -> null)
 
-(define cc.valid-check?
-  [Name Status] -> (and (string? Name) (element? Status ["pass" "fail" "unresolved"]))
+(define cc.compatible-statuses?
+  [] [] -> true
+  [Expected | Rest] [Actual | Others] ->
+    (and (or (= Actual "unknown") (= Expected Actual))
+         (cc.compatible-statuses? Rest Others))
+  _ _ -> false)
+
+(define cc.cell-statuses
+  "both" -> ["present" "present"]
+  "static_only" -> ["present" "absent"]
+  "runtime_only" -> ["absent" "present"]
+  "neither" -> ["absent" "absent"]
+  _ -> [])
+
+\\ Shared obsolescence check across 2-way cells and 3-way status triples.
+(define cc.status-obsolete?
+  Expected [] Closed ->
+    (let Inferred (map (/. Complete (cc.status (cc.truth [] Complete))) Closed)
+      (or (= Expected (map (/. Ignored "present") Closed))
+          (= Expected (map (/. Ignored "absent") Closed))
+          (not (element? "unknown" Inferred))
+          (not (cc.compatible-statuses? Expected Inferred))))
+  Expected Matches Closed ->
+    (or (= Expected (map (/. Ignored "present") Closed))
+        (not (cc.some (/. Actual (cc.compatible-statuses? Expected Actual)) Matches))))
+
+(define cc.blocked
+  [_ "both" | _] -> false
+  [_ ["present" "present" "present"] | _] -> false
+  [_ _ _ _ _ _ null] -> true
+  [_ _ _ _ null] -> true
   _ -> false)
 
-(define cc.validate-checks
-  [] -> []
-  [Check | Rest] -> (do (cc.step)
-                        (if (cc.valid-check? Check)
-                            [Check | (cc.validate-checks Rest)]
-                            (simple-error "unauthorized check status")))
-  _ -> (simple-error "unauthorized check status"))
-
 (define cc.verdict
-  Blocked? Obsolete Blind ClosedFlags Checks ->
-    (let Validated (cc.validate-checks Checks)
-      (if (and (not Blocked?)
-               (empty? Obsolete)
-               (empty? Blind)
-               (cc.every (/. Flag Flag) ClosedFlags)
-               (cc.every (/. Check (= (head (tail Check)) "pass")) Validated))
-          "pass"
-          "fail")))
+  Findings Obsolete Blind ClosedFlags ->
+    (if (and (not (cc.some (function cc.blocked) Findings))
+             (empty? Obsolete)
+             (empty? Blind)
+             (cc.every-list? (/. Flag Flag) ClosedFlags))
+        "pass"
+        "fail"))
 
 (define cc.attribute-runtime
   Candidates R RC Cache ->
@@ -354,32 +387,15 @@
           (do (cc.push Index Surface Row)
               (cc.attribute-rows Rest RC Exact Templates Index Ambiguous [Surface | Surfaces])))))
 
-(define cc.reconcile-with
-  Candidates Targets [R RC RB] PreBlind Collisions PreClosed BuildFindings BuildObsolete Checks Cache ->
-    (cc.finish-reconcile
-      Candidates Targets RB PreBlind Collisions PreClosed BuildFindings BuildObsolete Checks
-      (cc.attribute-runtime Candidates R RC Cache)))
-
-(define cc.finish-reconcile
-  Candidates Targets RB PreBlind Collisions PreClosed BuildFindings BuildObsolete Checks
-  [Attributed Ambiguous RuntimeClosed RR] ->
-    (let Universe (cc.unique (append Targets (append Candidates RR)))
-         Findings (BuildFindings [Universe Attributed RuntimeClosed])
-         Obsolete (BuildObsolete [Findings RuntimeClosed])
-         Blind (append PreBlind (append RB (append Collisions Ambiguous)))
-         Verdict (cc.verdict (cc.some (/. F (cc.blocked F)) Findings)
-                             Obsolete Blind (append PreClosed [RuntimeClosed]) Checks)
-      ["ok" [Verdict Findings Obsolete Blind]]))
-
-(define cc.reconcile-findings
-  Static StaticClosed Exemptions Cache [Universe Attributed RuntimeClosed] ->
-    (map (/. T (cc.finding T Static Attributed StaticClosed RuntimeClosed Exemptions Cache))
-         Universe))
-
-(define cc.reconcile-obsolete
-  StaticClosed Exemptions Cache [Findings RuntimeClosed] ->
-    (if (empty? Exemptions) []
-        (cc.obsolete Findings StaticClosed RuntimeClosed Exemptions Cache)))
+(define cc.static-collisions
+  SS Cache ->
+    (let ByShape (cc.index SS (/. T (cc.shape T Cache)))
+         Shapes (cc.duplicate (map (/. T (cc.shape T Cache)) SS))
+      (map (/. Shape
+               (let Spellings (cc.unique (reverse (cc.lookup ByShape Shape)))
+                 ["colliding-static-surfaces"
+                  (if (cc.multiple? Spellings) Shape (head Spellings))]))
+           Shapes)))
 
 \\ Keep an exact discovered target spelling; otherwise use the first spelling
 \\ in the inventory for that shape. Target-only shapes keep their first alias.
@@ -404,31 +420,48 @@
   T _ [] [] -> [T]
   _ _ _ _ -> [])
 
+(define cc.finding
+  Surface Static Runtime SC RC Exemptions Cache ->
+    (do (cc.step)
+        (let S (reverse (cc.lookup Static Surface))
+             R (reverse (cc.lookup Runtime Surface))
+             ST (cc.truth S SC)
+             RT (cc.truth R RC)
+             Cell (cc.cell ST RT)
+          [[Surface Cell S R SC RC (cc.exemption (cc.shape Surface Cache) Cell Exemptions)]
+           [(cc.shape Surface Cache) [(cc.status ST) (cc.status RT)]]])))
+
 (define cc.reconcile
-  [S SC SB] Runtime Targets Exemptions Checks ->
+  [S SC SB] [R RC RB] Targets Exemptions ->
     (let Cache (shen.dict 8)
-         SS (map (/. Row (head Row)) S)
+         SS (map (function head) S)
          Collisions (cc.static-collisions SS Cache)
          StaticClosed (and SC (empty? Collisions))
-         Support (cc.index S (/. Row (head Row)))
+         Support (cc.index S (function head))
          ExemptionIndex (cc.exemptions Exemptions Cache)
-      (cc.reconcile-with
-        SS (cc.resolve-targets Targets SS Support Cache) Runtime SB Collisions [StaticClosed]
-        (/. State (cc.reconcile-findings Support StaticClosed ExemptionIndex Cache State))
-        (/. State (cc.reconcile-obsolete StaticClosed Exemptions Cache State))
-        Checks Cache)))
-
-(define cc.some
-  _ [] -> false
-  F [X | Xs] -> (or (F X) (cc.some F Xs)))
-
-(define cc.every
-  _ [] -> true
-  F [X | Xs] -> (do (cc.step) (and (F X) (cc.every F Xs))))
-
-(define cc.filter
-  _ [] -> []
-  F [X | Xs] -> (do (cc.step) (if (F X) [X | (cc.filter F Xs)] (cc.filter F Xs))))
+         ResolvedTargets (cc.resolve-targets Targets SS Support Cache)
+         Attr (cc.attribute-runtime SS R RC Cache)
+         Attributed (nth 1 Attr)
+         Ambiguous (nth 2 Attr)
+         RuntimeClosed (nth 3 Attr)
+         RR (nth 4 Attr)
+         Universe (cc.unique (append ResolvedTargets (append SS RR)))
+         Built (map (/. T (cc.finding T Support Attributed StaticClosed RuntimeClosed
+                                      ExemptionIndex Cache))
+                    Universe)
+         Findings (map (function head) Built)
+         Obsolete (if (empty? Exemptions)
+                      []
+                      (let StatusIndex (cc.index Built (/. Pair (head (head (tail Pair)))))
+                        (cc.filter (/. E (let Shape (cc.shape (head E) Cache)
+                                              Rows (cc.lookup StatusIndex Shape)
+                                              Statuses (map (/. Pair (head (tail (head (tail Pair))))) Rows)
+                                           (cc.status-obsolete? (cc.cell-statuses (head (tail E)))
+                                                                Statuses [StaticClosed RuntimeClosed])))
+                                   Exemptions)))
+         Blind (append SB (append RB (append Collisions Ambiguous)))
+         Verdict (cc.verdict Findings Obsolete Blind [StaticClosed RuntimeClosed])
+      ["ok" [Verdict Findings Obsolete Blind]]))
 
 (define cc.canonical-row
   [Surface | Rest] Cache -> [(cc.shape Surface Cache) [Surface | Rest]])
@@ -436,80 +469,70 @@
 (define cc.rows-for
   T Index -> (map (/. Entry (head (tail Entry))) (reverse (cc.lookup Index T))))
 
-(define cc.status
-  true -> "present"
-  false -> "absent"
-  unknown -> "unknown")
-
 (define cc.parity-finding
-  T [D S R] [DC SC RC] Exemptions ->
+  T D S R DC SC RC Exemptions ->
     (do (cc.step)
         (let DS (cc.rows-for T D)
              SS (cc.rows-for T S)
              RS (reverse (cc.lookup R T))
-             Status (map (/. Truth (cc.status Truth)) [(cc.truth DS DC) (cc.truth SS SC) (cc.truth RS RC)])
+             Status (map (function cc.status) [(cc.truth DS DC) (cc.truth SS SC) (cc.truth RS RC)])
           [T Status [DS SS RS] [DC SC RC] (cc.exemption T Status Exemptions)])))
-
-(define cc.compatible-statuses?
-  [] [] -> true
-  [Expected | Rest] [Actual | Others] ->
-    (and (or (= Actual "unknown") (= Expected Actual))
-         (cc.compatible-statuses? Rest Others))
-  _ _ -> false)
-
-(define cc.parity-exemption-obsolete?
-  [E Status _] Findings Closed Cache ->
-    (let Matches (cc.lookup Findings (cc.shape E Cache))
-         Actual (if (empty? Matches)
-                    (map (/. Complete (cc.status (cc.truth [] Complete))) Closed)
-                    (head (tail (head Matches))))
-      \\ A missing surface in a fully closed universe is an obsolete exemption.
-      (or (= Status ["present" "present" "present"])
-          (and (empty? Matches) (not (element? "unknown" Actual)))
-          (not (cc.compatible-statuses? Status Actual)))))
 
 (define cc.surface-collisions
   Tag Surfaces -> (map (/. T [Tag T]) (cc.duplicate Surfaces)))
 
-(define cc.parity-findings
-  Declared Static DeclaredClosed StaticClosed Exemptions [Universe Attributed RuntimeClosed] ->
-    (map (/. T (cc.parity-finding T [Declared Static Attributed]
-                                  [DeclaredClosed StaticClosed RuntimeClosed] Exemptions))
-         Universe))
-
-(define cc.parity-obsolete
-  Exemptions DC SC Cache [Findings RC] ->
-    (if (empty? Exemptions) []
-        (let Index (cc.index Findings (/. F (head F)))
-          (cc.filter (/. E (cc.parity-exemption-obsolete? E Index [DC SC RC] Cache)) Exemptions))))
-
 (define cc.parity
-  [D DC DB] [S SC SB] Runtime Targets Exemptions Checks ->
+  [D DC DB] [S SC SB] [R RC RB] Targets Exemptions ->
     (let Cache (shen.dict 8)
          Declared (map (/. Row (cc.canonical-row Row Cache)) D)
          Static (map (/. Row (cc.canonical-row Row Cache)) S)
-         DD (map (/. Row (head Row)) Declared)
-         SS (map (/. Row (head Row)) Static)
+         DD (map (function head) Declared)
+         SS (map (function head) Static)
          Candidates (cc.unique (append DD SS))
          DeclaredCollisions (cc.surface-collisions "colliding-declared-surfaces" DD)
          StaticCollisions (cc.surface-collisions "colliding-static-surfaces" SS)
          DeclaredClosed (and DC (empty? DeclaredCollisions))
          StaticClosed (and SC (empty? StaticCollisions))
-         DeclaredSupport (cc.index Declared (/. Row (head Row)))
-         StaticSupport (cc.index Static (/. Row (head Row)))
+         DeclaredSupport (cc.index Declared (function head))
+         StaticSupport (cc.index Static (function head))
          ExemptionIndex (cc.exemptions Exemptions Cache)
-      (cc.reconcile-with
-        Candidates (map (/. T (do (cc.step) (cc.shape T Cache))) Targets) Runtime
-        (append DB SB) (append DeclaredCollisions StaticCollisions)
-        [DeclaredClosed StaticClosed]
-        (/. State (cc.parity-findings DeclaredSupport StaticSupport
-                                      DeclaredClosed StaticClosed ExemptionIndex State))
-        (/. State (cc.parity-obsolete Exemptions DeclaredClosed StaticClosed Cache State))
-        Checks Cache)))
+         TargetShapes (map (/. T (do (cc.step) (cc.shape T Cache))) Targets)
+         Attr (cc.attribute-runtime Candidates R RC Cache)
+         Attributed (nth 1 Attr)
+         Ambiguous (nth 2 Attr)
+         RuntimeClosed (nth 3 Attr)
+         RR (nth 4 Attr)
+         Universe (cc.unique (append TargetShapes (append Candidates RR)))
+         Findings (map (/. T (cc.parity-finding T DeclaredSupport StaticSupport Attributed
+                                                 DeclaredClosed StaticClosed RuntimeClosed
+                                                 ExemptionIndex))
+                       Universe)
+         Obsolete (if (empty? Exemptions)
+                      []
+                      (let StatusIndex (cc.index Findings (function head))
+                        (cc.filter (/. E (let Rows (cc.lookup StatusIndex (cc.shape (head E) Cache))
+                                              Statuses (map (/. F (head (tail F))) Rows)
+                                           (cc.status-obsolete? (head (tail E)) Statuses
+                                                                [DeclaredClosed StaticClosed RuntimeClosed])))
+                                   Exemptions)))
+         Blind (append DB (append SB (append RB (append DeclaredCollisions
+                                                        (append StaticCollisions Ambiguous)))))
+         Verdict (cc.verdict Findings Obsolete Blind [DeclaredClosed StaticClosed RuntimeClosed])
+      ["ok" [Verdict Findings Obsolete Blind]]))
+
+(define cc.judge
+  [StaticScope RuntimeScope] Static Runtime Targets Exemptions ->
+    (do (cc.require-list (function cc.surface?) Targets "invalid target surface")
+        (cc.require-list (function cc.two-way-exemption?) Exemptions "invalid exemption")
+        (cc.reconcile (cc.admit "static" StaticScope Static)
+                      (cc.admit "observe" RuntimeScope Runtime) Targets Exemptions))
+  _ _ _ _ _ -> (simple-error "invalid judgment scope"))
 
 (define cc.judge-parity
-  [StaticScope RuntimeScope ContractScope] Static Runtime Contract Targets Exemptions Checks ->
-    (cc.parity (cc.admit "contract" ContractScope Contract)
-               (cc.admit "static" StaticScope Static)
-               (cc.admit "observe" RuntimeScope Runtime)
-               Targets Exemptions Checks))
+  [StaticScope RuntimeScope ContractScope] Static Runtime Contract Targets Exemptions ->
+    (do (cc.require-list (function cc.surface?) Targets "invalid target surface")
+        (cc.require-list (function cc.parity-exemption?) Exemptions "invalid exemption")
+        (cc.parity (cc.admit "contract" ContractScope Contract)
+                   (cc.admit "static" StaticScope Static)
+                   (cc.admit "observe" RuntimeScope Runtime) Targets Exemptions))
+  _ _ _ _ _ _ -> (simple-error "invalid judgment scope"))

@@ -36,7 +36,8 @@ def _bound_name(node):
     if isinstance(node, (ast.arg, ast.alias)):
         return node.arg if isinstance(node, ast.arg) else node.asname or node.name.split(".")[0]
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
-                         ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                         ast.ExceptHandler, ast.MatchAs, ast.MatchStar,
+                         ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple)):
         return node.name
     if isinstance(node, ast.MatchMapping):
         return node.rest
@@ -178,7 +179,7 @@ def _unstable_config(variable, bindings, loads, owners):
                 return True
             if isinstance(owner, ast.Assign) and len(owner.targets) != 1:
                 return True
-            if isinstance(owner.value, LITERAL_CONFIG):
+            if owner.value is None or isinstance(owner.value, LITERAL_CONFIG):
                 return True
     return any(
         not isinstance(owners[node], ast.Subscript) or owners[node].value is not node

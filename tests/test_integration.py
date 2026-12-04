@@ -365,9 +365,13 @@ caller = "worker"
             ("mutated", {"mode": "fast"}, program + 'REGISTRY.update({"fast": slow})\n', "mutation or escape"),
             ("shadowed", {"mode": "fast"}, program.replace("def handle():", "def handle(REGISTRY):"), "shadowed"),
             ("reassigned", {"mode": "fast"}, program + "REGISTRY = {}\n", "reassigned"),
+            ("type_param_shadowed", {"mode": "fast"}, program.replace("def handle():", "def handle[REGISTRY]():"),
+             "shadowed"),
             ("literal_config", {"mode": "fast"}, 'settings = {"mode": "slow"}\n' + program,
              "config variable is shadowed, reassigned, mutated, or escapes"),
             ("annotated_literal", {"mode": "fast"}, 'settings: dict = {"mode": "slow"}\n' + program,
+             "config variable is shadowed, reassigned, mutated, or escapes"),
+            ("uninitialized_annassign", {"mode": "fast"}, "settings: dict\n" + program,
              "config variable is shadowed, reassigned, mutated, or escapes"),
             ("chained_config", {"mode": "fast"}, "settings = alias = load()\n" + program,
              "config variable is shadowed, reassigned, mutated, or escapes"),
@@ -463,6 +467,50 @@ json = {"/favorited" = false}
             "field": "json", "pointer": "/favorited", "expected": False,
             "observed": True, "match": False,
         })
+
+    def test_replay_normalizes_percent_encoded_case_path(self):
+        requested_paths = []
+
+        class Notes(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested_paths.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(evidence.canonical({"ok": True}))
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Notes)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = str(server.server_port)
+        raw = self.har.read_bytes()
+        updated = raw.replace(b"18431", port.encode())
+        self.har.write_bytes(updated)
+        self.config.write_text(self.config.read_text().replace("18431", port).replace(
+            evidence.digest(raw), evidence.digest(updated),
+        ) + """
+[[exemptions]]
+surface = "POST /notes/{id}/archive"
+cell = "static_only"
+reason = "Archive behavior has its own test."
+
+[replay.cases.encoded-read]
+method = "GET"
+path = "/%6e%6f%74%65%73"
+status = 200
+json = {"/ok" = true}
+""")
+        self.prepare()
+        replay_report = self.cli("replay")
+        self.assertEqual(replay_report["verdict"], "pass")
+        self.assertEqual(replay_report["findings"][0]["path"], "/notes")
+        self.assertEqual(requested_paths, ["/notes"])
+        self.assertEqual(self.cli("gate")["verdict"], "pass")
 
     def test_required_outcomes_pass_and_fail_with_fresh_evidence(self):
         runner = self.example / "run-tests.py"
@@ -874,15 +922,19 @@ reason = "Keep while runtime is incomplete"
 
     def test_two_way_static_shape_collision(self):
         go = self.example / "main.go"
-        go.write_text(go.read_text().replace(
-            'route("GET /notes", listNotes)',
-            'route("GET /notes", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{note_id}", listNotes)',
-        ))
-        self.bind_sources()
-        self.prepare()
-        report = self.cli("gate", status=1)
-        self.assertIn(["colliding-static-surfaces", ["GET", "/notes/{param}"]], report["unresolved"])
-        self.assertTrue(all(not finding["static_complete"] for finding in report["findings"]))
+        original = go.read_text()
+        for scenario, replacement in [
+            ("distinct", 'route("GET /notes", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{note_id}", listNotes)'),
+            ("mixed_exact_and_shape", 'route("GET /notes", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{id}", listNotes)\n\troute("GET /notes/{note_id}", listNotes)'),
+        ]:
+            with self.subTest(scenario=scenario):
+                go.write_text(original.replace('route("GET /notes", listNotes)', replacement))
+                self.bind_sources()
+                work = self.work.with_name(scenario)
+                self.prepare(work=work)
+                report = self.cli("gate", work=work, status=1)
+                self.assertIn(["colliding-static-surfaces", ["GET", "/notes/{param}"]], report["unresolved"])
+                self.assertTrue(all(not finding["static_complete"] for finding in report["findings"]))
 
     def test_sqlite_replay_rejects_traversal_and_symlinks(self):
         outside = self.example.parent / "outside.sqlite3"
@@ -1226,18 +1278,35 @@ ignore_statuses = [400, 401, 404]
         self.assertIn(["unsuccessful-har-response", None, None], err_report["unresolved"])
         self.assertTrue(all(not f["runtime_complete"] for f in err_report["findings"]))
 
-        # Invalid ignore_paths or ignore_statuses fail with status=2 (operational_failure).
-        for name, snippet in [
-            ("relative-path", 'ignore_paths = ["relative"]\n'),
-            ("dotdot-path", 'ignore_paths = ["/../bad"]\n'),
-            ("status-200", "ignore_statuses = [200]\n"),
-            ("status-bool", "ignore_statuses = [true]\n"),
+        # Invalid ignore_paths, ignore_statuses, or plugin+filter combinations fail during discover with status=2.
+        plugin_block = (
+            '[plugins.observe]\n'
+            'name = "fixture-plugin"\n'
+            'version = "1.0.0"\n'
+            'path = "plugin"\n'
+            f'sha256 = "{"0" * 64}"\n'
+        )
+        for name, snippet, expected_error in [
+            ("relative-path", 'ignore_paths = ["relative"]\n', None),
+            ("dotdot-path", 'ignore_paths = ["/../bad"]\n', None),
+            ("dot-segment", 'ignore_paths = ["/notes/."]\n', None),
+            ("template-braces", 'ignore_paths = ["/notes/{id}"]\n', None),
+            ("encoded-slash-glob", 'ignore_paths = ["/notes/%2f*"]\n', None),
+            ("space-path", 'ignore_paths = ["/notes/hello world"]\n', None),
+            ("status-200", "ignore_statuses = [200]\n", None),
+            ("status-bool", "ignore_statuses = [true]\n", None),
+            ("plugin-ignore-paths", 'ignore_paths = ["/favicon.ico"]\n' + plugin_block,
+             "observe filters require built-in HAR observation"),
+            ("plugin-ignore-statuses", "ignore_statuses = [404]\n" + plugin_block,
+             "observe filters require built-in HAR observation"),
         ]:
             with self.subTest(name=name):
                 self.config.write_text(base + snippet)
                 invalid = self.work.with_name(f"invalid-{name}")
                 failure = self.cli("discover", work=invalid, status=2)
                 self.assertIn("operational_failure", failure)
+                if expected_error is not None:
+                    self.assertIn(expected_error, failure["operational_failure"])
 
 
 class Supervision(unittest.TestCase):
@@ -1245,27 +1314,33 @@ class Supervision(unittest.TestCase):
         source = ["source"]
         run = ["run", "http", "localhost", 80]
         policy = ["source", "policy"]
-        routes = [["GET", f"/page-{index}"] for index in range(350)]
-        static = ["static",
-                  [["static_surface", [route, "handler", "main.go", 1]] for route in routes],
-                  [["static_surface", source, "go-query-inventory/v1"]], []]
-        runtime = ["observe", [["runtime_surface", [route, 200]] for route in routes],
-                   [["runtime_surface", run, "har-capture-inventory/v1"]], []]
-        contract = ["contract",
-                    [["declared_surface", [route, "api.json", "/paths"]] for route in routes],
-                    [["declared_surface", policy, "openapi-path-inventory/v1"]], []]
+        inventories = [
+            ("literal", [["GET", f"/page-{index}"] for index in range(350)],
+             [["GET", f"/page-{index}"] for index in range(350)]),
+            ("parameterized", [["GET", f"/r{index}/{{id}}"] for index in range(300)],
+             [["GET", f"/r{index}/1"] for index in range(300)]),
+        ]
         with Worker() as worker:
-            for command, scopes, roles in (
-                ("judge", [source, run], [static, runtime]),
-                ("judge-parity", [source, run, policy], [static, runtime, contract]),
-            ):
-                with self.subTest(command=command):
-                    verdict, findings, obsolete, gaps = worker.request(
-                        [command, 100_000, scopes, *roles, [], []]
-                    )
-                    self.assertEqual(verdict, "pass")
-                    self.assertEqual(len(findings), len(routes))
-                    self.assertEqual((obsolete, gaps), ([], []))
+            for kind, declared_routes, observed_routes in inventories:
+                static = ["static",
+                          [["static_surface", [route, "handler", "main.go", 1]] for route in declared_routes],
+                          [["static_surface", source, "go-query-inventory/v1"]], []]
+                runtime = ["observe", [["runtime_surface", [route, 200]] for route in observed_routes],
+                           [["runtime_surface", run, "har-capture-inventory/v1"]], []]
+                contract = ["contract",
+                            [["declared_surface", [route, "api.json", "/paths"]] for route in declared_routes],
+                            [["declared_surface", policy, "openapi-path-inventory/v1"]], []]
+                for command, scopes, roles in (
+                    ("judge", [source, run], [static, runtime]),
+                    ("judge-parity", [source, run, policy], [static, runtime, contract]),
+                ):
+                    with self.subTest(kind=kind, command=command):
+                        verdict, findings, obsolete, gaps = worker.request(
+                            [command, 100_000, scopes, *roles, [], []]
+                        )
+                        self.assertEqual(verdict, "pass")
+                        self.assertEqual(len(findings), len(declared_routes))
+                        self.assertEqual((obsolete, gaps), ([], []))
 
     def test_two_way_target_alias_and_incomplete_parity_exemption(self):
         source = ["source"]
@@ -1292,6 +1367,33 @@ class Supervision(unittest.TestCase):
             self.assertEqual(verdict, "fail")
             self.assertEqual(findings[0][1], ["present", "present", "unknown"])
             self.assertEqual(obsolete, [])
+
+            # Dead absent*3 exemptions outside Targets are still obsolete even when static is incomplete.
+            dead_absent = [["GET", "/notes/typo"], ["absent", "absent", "absent"], "Dead typo"]
+            for name, incomplete_static in [
+                ("unclosed", ["static", [], [], []]),
+                ("blind", ["static", [], [], [["blind", "x", 1]]]),
+            ]:
+                with self.subTest(parity_incomplete=name):
+                    verdict, _, obsolete, _ = worker.request(
+                        ["judge-parity", 100_000, [source, run, policy],
+                         incomplete_static, runtime, contract, [], [dead_absent]]
+                    )
+                    self.assertEqual(verdict, "fail")
+                    self.assertEqual(obsolete, [dead_absent])
+
+            # In 2-way mode with incomplete runtime and Targets = [], neither and statically-present
+            # runtime_only exemptions are still obsolete.
+            notes_static = ["static", [["static_surface", [["GET", "/notes"], "listNotes", "main.go", 1]]],
+                            [["static_surface", source, "go-query-inventory/v1"]], []]
+            dead_neither = [["GET", "/notes/typo"], "neither", "Dead typo"]
+            dead_runtime_only = [["GET", "/notes"], "runtime_only", "Already statically present"]
+            verdict, _, obsolete, _ = worker.request(
+                ["judge", 100_000, [source, run], notes_static, ["observe", [], [], []],
+                 [], [dead_neither, dead_runtime_only]]
+            )
+            self.assertEqual(verdict, "fail")
+            self.assertEqual(obsolete, [dead_neither, dead_runtime_only])
 
     def test_unicode_and_independent_requests(self):
         with Worker() as worker:
@@ -1421,27 +1523,50 @@ class Supervision(unittest.TestCase):
         self.assertEqual(truncated.returncode, 0, truncated.stderr.decode())
         self.assertEqual(json.loads(truncated.stdout), ["error", "truncated worker frame"])
 
-    def test_worker_checks_verdict_authority(self):
+    def test_worker_rejects_malformed_inputs_without_stdout_corruption(self):
         static_scope = ["source"]
         runtime_scope = ["run", "http", "localhost", 80]
         contract_scope = ["source", "policy"]
         static = ["static", [], [["static_surface", static_scope, "go-query-inventory/v1"]], []]
         runtime = ["observe", [], [["runtime_surface", runtime_scope, "har-capture-inventory/v1"]], []]
         contract = ["contract", [], [["declared_surface", contract_scope, "openapi-path-inventory/v1"]], []]
-        judge_args = [1000, [static_scope, runtime_scope], static, runtime, [], []]
-        parity_args = [1000, [static_scope, runtime_scope, contract_scope], static, runtime, contract, [], []]
+        judge_scope = [static_scope, runtime_scope]
+        parity_scope = [static_scope, runtime_scope, contract_scope]
+
+        malformed_requests = [
+            ("8-arg-judge", ["judge", 1000, judge_scope, static, runtime, [], [], []]),
+            ("9-arg-judge-parity", ["judge-parity", 1000, parity_scope, static, runtime, contract, [], [], []]),
+            ("judge-bad-target-item", ["judge", 1000, judge_scope, static, runtime, ["bad"], []]),
+            ("judge-targets-not-list", ["judge", 1000, judge_scope, static, runtime, "not-a-list", []]),
+            ("parity-bad-target-item", ["judge-parity", 1000, parity_scope, static, runtime, contract, ["bad"], []]),
+            ("parity-targets-not-list", ["judge-parity", 1000, parity_scope, static, runtime, contract, "not-a-list", []]),
+            ("judge-bad-exemption-item", ["judge", 1000, judge_scope, static, runtime, [], ["bad"]]),
+            ("judge-bad-exemption-cell", ["judge", 1000, judge_scope, static, runtime, [], [[["GET", "/x"], "bogus", "r"]]]),
+            ("parity-bad-exemption-item", ["judge-parity", 1000, parity_scope, static, runtime, contract, [], ["bad"]]),
+            ("parity-bad-exemption-status", [
+                "judge-parity", 1000, parity_scope, static, runtime, contract, [],
+                [[["GET", "/x"], ["present", "bogus", "absent"], "r"]],
+            ]),
+            ("judge-bad-scope", ["judge", 1000, ["only-one"], static, runtime, [], []]),
+            ("parity-bad-scope", ["judge-parity", 1000, ["only-one"], static, runtime, contract, [], []]),
+            ("judge-non-list-blind", ["judge", 1000, judge_scope, ["static", [], [], 123], runtime, [], []]),
+            ("parity-non-list-blind", ["judge-parity", 1000, parity_scope, ["static", [], [], 123], runtime, contract, [], []]),
+        ]
         with Worker() as worker:
-            for command, base_args in [("judge", judge_args), ("judge-parity", parity_args)]:
-                with self.subTest(command=command):
-                    self.assertEqual(
-                        worker.request([command, *base_args, [["outcomes", "pass"], ["replay", "pass"]]])[0],
-                        "pass",
-                    )
-                    for checks in ([["outcomes", "fail"]], [["replay", "unresolved"]]):
-                        self.assertEqual(worker.request([command, *base_args, checks])[0], "fail")
-                    with self.assertRaisesRegex(WorkerFailure, "unauthorized check status"):
-                        worker.request([command, *base_args, [["outcomes", "invalid"]]])
-                    self.assertEqual(
-                        worker.request([command, *base_args, [["outcomes", "pass"], ["replay", "pass"]]])[0],
-                        "pass",
-                    )
+            for name, payload in malformed_requests:
+                with self.subTest(case=name):
+                    with self.assertRaises(WorkerFailure):
+                        worker.request(payload)
+                    self.assertEqual(worker.request(["echo", "recovered"]), "recovered")
+
+        executable = os.environ.get("CAPCOV_WORKER", "capcov-worker")
+        raw_input = evidence.canonical(["judge", 1000, judge_scope, static, runtime, ["bad"], []]) + b"\n"
+        run = subprocess.run([executable], input=raw_input, capture_output=True, timeout=5)
+        self.assertEqual(run.returncode, 0, run.stderr.decode())
+        self.assertNotIn(b"partial function", run.stdout)
+        self.assertNotIn(b"track", run.stdout)
+        lines = run.stdout.splitlines()
+        self.assertEqual(len(lines), 1)
+        reply = json.loads(lines[0])
+        self.assertEqual(reply[0], "error")
+        self.assertIsInstance(reply[1], str)

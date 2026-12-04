@@ -4,7 +4,7 @@ import argparse
 import fcntl
 import hmac
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import secrets
 import stat
 import subprocess
@@ -13,7 +13,7 @@ import tempfile
 import tomllib
 
 from . import commands, contract, environment, evidence, outcomes, plugin, producers, replay, scip
-from .http import origin, shape, surface
+from .http import normalize_ignore_pattern, origin, shape, surface
 from .worker import Worker, WorkerFailure
 
 
@@ -92,14 +92,15 @@ def project(path):
         required_files.add(openapi[0])
     source_id, files = evidence.snapshot(root, patterns, required_files)
     observe_spec = config["observe"]
+    if "observe" in config.get("plugins", {}) and (
+        "ignore_paths" in observe_spec or "ignore_statuses" in observe_spec
+    ):
+        raise ValueError("observe filters require built-in HAR observation")
     expected_origin = origin(observe_spec["origin"])
     ignore_paths = observe_spec.get("ignore_paths", [])
-    if not isinstance(ignore_paths, list) or any(
-        not isinstance(p, str) or not p or not p.startswith("/") or p.startswith("//")
-        or ".." in PurePosixPath(p).parts or any(c in p for c in "\r\n\0")
-        for p in ignore_paths
-    ):
+    if not isinstance(ignore_paths, list) or any(not isinstance(p, str) for p in ignore_paths):
         raise ValueError("observe.ignore_paths must be a list of path patterns starting with '/'")
+    ignore_paths = [normalize_ignore_pattern(p) for p in ignore_paths]
     ignore_statuses = observe_spec.get("ignore_statuses", [])
     if not isinstance(ignore_statuses, list) or any(
         type(s) is not int or not 400 <= s <= 599
@@ -337,7 +338,6 @@ def run_locked(args):
                 scip_spec, args.config.parent, source_id, files, locations,
                 [row["args"] for row in envelope["facts"]],
             )
-    worker_checks = []
     scip_result = None
     if scip_report is not None:
         gaps = [
@@ -346,11 +346,9 @@ def run_locked(args):
             for row in rows if "unresolved" in row
         ]
         scip_result = {**scip_report, "unresolved": gaps}
-        worker_checks.append(["scip", "fail" if gaps else "pass"])
     env_report = None
     if recovery:
         env_report = environment.recover(recovery, files)
-        worker_checks.append(["environment", env_report["verdict"]])
     aux_reports = {}
     for name, (issuer, relation, predicate, judge, spec, _) in checks.items():
         envelope = None
@@ -365,9 +363,7 @@ def run_locked(args):
             }]
             if envelope["closed"] and envelope["closed"] != expected_closed:
                 raise ValueError(f"{name} completeness witness scope mismatch")
-        aux_report = judge(spec, envelope)
-        aux_reports[name] = aux_report
-        worker_checks.append([name, aux_report["verdict"]])
+        aux_reports[name] = judge(spec, envelope)
     targets = [surface(*row.split(" ", 1), template=True) for row in config.get("targets", [])]
     exemptions = [
         [surface(*row["surface"].split(" ", 1), template=True), row["cell"], row["reason"]]
@@ -379,10 +375,10 @@ def run_locked(args):
         if cell not in {"static_only", "runtime_only", "neither"} or not isinstance(reason, str) or not reason.strip():
             raise ValueError("exemptions require a gap cell and reason")
     if openapi is None:
-        request = ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions, worker_checks]
+        request = ["judge", 100_000, [static_scope, runtime_scope], *admitted, targets, exemptions]
     else:
         request = ["judge-parity", 100_000, [static_scope, runtime_scope, contract_scope],
-                   *admitted, targets, contract.exemptions(config["contract"]), worker_checks]
+                   *admitted, targets, contract.exemptions(config["contract"])]
     with Worker() as worker:
         verdict, findings, obsolete, blind = worker.request(request)
     if openapi is not None:
@@ -400,8 +396,13 @@ def run_locked(args):
             finding for finding in findings
             if shape(finding["surface"].split(" ", 1)) == requested
         ]
+    aux_passed = (
+        (scip_result is None or not scip_result["unresolved"])
+        and (env_report is None or env_report["verdict"] == "pass")
+        and all(r["verdict"] == "pass" for r in aux_reports.values())
+    )
     result = {
-        "verdict": verdict,
+        "verdict": "pass" if verdict == "pass" and aux_passed else "fail",
         "binding": binding,
         "coverage_evidence": evidence_used,
         "findings": findings,

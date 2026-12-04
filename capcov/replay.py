@@ -67,8 +67,9 @@ def cases(spec):
     configured = spec["cases"]
     if not isinstance(configured, dict) or not configured:
         raise ValueError("replay.cases must define at least one named case")
+    normalized = {}
     for name, case in configured.items():
-        surface(case["method"], case["path"])
+        _, path = surface(case["method"], case["path"])
         _sqlite_assertions(case, name)
         status = case["status"]
         if type(status) is not int or not 100 <= status <= 599:
@@ -87,7 +88,8 @@ def cases(spec):
                 evidence.canonical(case["request_json"])
         except (ValueError, TypeError, RecursionError) as exc:
             raise ValueError(f"non-canonicalizable JSON in replay case {name}: {exc}") from exc
-    return configured
+        normalized[name] = {**case, "path": path}
+    return normalized
 
 
 def _select(document, pointer):

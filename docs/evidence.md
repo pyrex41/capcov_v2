@@ -33,7 +33,7 @@ The host issues evidence using a private per-work-directory HMAC key. Keep the w
 | `outcomes` | `command_exit` (`[exit_status]`) and `test_observations` (`[case_id, statuses]`) | `junit-outcomes/v1`, scoped to `[run_id, policy_sha256]`. |
 | `replay` | `replay_case` (`[case_name, observed]`) | `http-replay/v1`, scoped to `[run_id, policy_sha256]`. |
 
-The kernel verifies the relation, argument types, predicate, and exact scope for the authenticated role. A blind spot prevents the affected producer from issuing a closure witness. A positive fact establishes presence. Absent facts establish absence only under a matching witness. If either side is unknown, the corresponding cell is `unresolved`. When both sides are known, the kernel applies these rules.
+For `static`, `observe`, and `contract`, the kernel verifies the relation, argument types, predicate, and exact scope. For `outcomes` and `replay`, the host verifies the authenticated envelope, relation arguments, and completeness witness. A blind spot prevents the affected producer from issuing a closure witness. A positive fact establishes presence. Absent facts establish absence only under a matching witness. If either side is unknown, the corresponding cell is `unresolved`. When both sides are known, the kernel applies these rules.
 
 | Static | Runtime | Cell |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ The host invokes a temporary copy of the exact registered bytes with a minimal e
 
 The Python host supervises one Shen/JIT process per session. The process accepts LF-delimited UTF-8 JSON frames up to 1 MiB. Each frame is data decoded by Shen's JSON library. Worker output uses the same framing.
 
-A judgment request is `["judge", budget, [static_scope, runtime_scope], static, runtime, targets, exemptions]` (with an optional trailing `checks` array of `[name, status]` pairs where status is `pass`, `fail`, or `unresolved`). Each role's evidence is `[role, rows, witnesses, unresolved]`, with fact rows encoded as `[relation, args]` and witnesses as `[relation, scope_args, predicate]`. Each target is `[method, path]` and each exemption is `[target, cell, reason]`.
+A judgment request is `["judge", budget, [static_scope, runtime_scope], static, runtime, targets, exemptions]`. Each role's evidence is `[role, rows, witnesses, unresolved]`, with fact rows encoded as `[relation, args]` and witnesses as `[relation, scope_args, predicate]`. Each target is `[method, path]` and each exemption is `[target, cell, reason]`.
 
 For `static`, `observe`, and `contract` evidence, the worker grants completeness only with one witness, no unresolved entries, and an exact match to the role's relation, predicate, and request scope. The scope must be an array of the documented shape: source digest, policy digest, and run ID positions hold nonempty strings; the runtime scheme is `http` or `https`, the host is a nonempty string, and the port is a JSON integer from 1 through 65535. The host derives and authenticates the identifiers and normalizes the origin. With no witness, the role remains incomplete and the worker does not use its scope.
 
@@ -66,7 +66,7 @@ Coverage judgments include the admitted producer identities, artifact digests,
 and completeness witnesses. Missing witnesses and worker-reported blind spots
 remain visible even when the surface inventory is empty.
 
-Configured outcome and replay checks publish immutable `capcov-evidence/v1` envelopes (`outcomes.json` and `replay.json`) authenticated with the work directory key. Outcome envelopes retain the test command exit status, JUnit digest, and observed case statuses. Replay envelopes retain HTTP status, selected JSON values and the body digest when applicable, or a reason observation failed. The host verifies each envelope against the same policy and run and passes auxiliary check statuses to the worker so the worker computes the single gate verdict. An absent or inconclusive required check blocks a pass.
+Configured outcome and replay checks publish immutable `capcov-evidence/v1` envelopes (`outcomes.json` and `replay.json`) authenticated with the work directory key. Outcome envelopes retain the test command exit status, JUnit digest, and observed case statuses. Replay envelopes retain HTTP status, selected JSON values and the body digest when applicable, or a reason observation failed. The host verifies each envelope against the same policy and run. An absent, incomplete, or failing auxiliary check blocks a gate pass.
 
 ### OpenAPI parity evidence
 
@@ -78,8 +78,7 @@ OpenAPI operation under `/notes/{note_id}` produces this fact.
 ```
 
 The worker receives
-`["judge-parity", budget, [static_scope, runtime_scope, contract_scope], static, runtime, contract, targets, exemptions]`
-(with the same optional trailing `checks` array).
+`["judge-parity", budget, [static_scope, runtime_scope, contract_scope], static, runtime, contract, targets, exemptions]`.
 A parity finding contains the canonical surface, three statuses, three arrays
 of supporting rows, three completeness flags, and the exemption reason or
 `null`. The order is declared, discovered, exercised. An exemption contains

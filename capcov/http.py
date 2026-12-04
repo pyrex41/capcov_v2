@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 METHOD = re.compile(r"[A-Z][A-Z0-9-]*")
 UNRESERVED = re.compile(r"[A-Za-z0-9._~-]")
 PCHAR_RESERVED = ":@+,=!$&'()*;"
-WIRE_PATH_SAFE = "/%" + PCHAR_RESERVED
+WIRE_PATH_SAFE = "/%-._~" + PCHAR_RESERVED
 ESCAPES = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
 PARAMETER = re.compile(r"\{[A-Za-z_][A-Za-z_0-9]*\}")
 
@@ -57,11 +57,6 @@ def _normalize_path(path, *, template=False, glob_pattern=False):
             raise ValueError("unsupported HTTP path segment")
         parts.append(part)
     return "/" + "/".join(parts)
-
-
-def normalize_path(path):
-    """Canonicalize a concrete HTTP path without decoding escaped delimiters."""
-    return _normalize_path(path)
 
 
 def normalize_ignore_pattern(pattern):
