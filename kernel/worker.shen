@@ -535,6 +535,8 @@
     (and (cc.scope-string? Run) (cc.scope-string? Auth))
   ["branch-trace/v2" [Run Pol]] ->
     (and (cc.scope-string? Run) (cc.scope-string? Pol))
+  ["otlp-trace/v2" [Run Service]] ->
+    (and (cc.scope-string? Run) (cc.scope-string? Service))
   _ -> false)
 
 (define cc.blind-entry?

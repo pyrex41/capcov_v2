@@ -21,7 +21,7 @@ Canonical JSON uses sorted keys, compact separators `("," , ":")`, `ensure_ascii
 | --- | --- | --- |
 | `static` | `static_surface`, `static_branch`, `handler_symbol`, `call_edge`, `store_op`, `unresolved_call` | `static-inventory/v2 @ [source_sha256, policy_sha256]`<br/>`scip-graph/v2 @ [source_sha256, relations_sha256]` |
 | `contract` | `declared_surface`, `declared_scenario` | `openapi-inventory/v2 @ [source_sha256, policy_sha256]`<br/>`openspec-inventory/v2 @ [source_sha256, policy_sha256]` |
-| `observe` | `runtime_surface`, `runtime_negative_surface`, `runtime_branch` | `har-capture/v2 @ [run_id, scheme, host, port]`<br/>`cli-transcript/v2 @ [run_id, binary_sha256]`<br/>`rpc-capture/v2 @ [run_id, authority]`<br/>`branch-trace/v2 @ [run_id, policy_sha256]` |
+| `observe` | `runtime_surface`, `runtime_negative_surface`, `runtime_branch` | `har-capture/v2 @ [run_id, scheme, host, port]`<br/>`cli-transcript/v2 @ [run_id, binary_sha256]`<br/>`rpc-capture/v2 @ [run_id, authority]`<br/>`branch-trace/v2 @ [run_id, policy_sha256]`<br/>`otlp-trace/v2 @ [run_id, service_name]` |
 | `outcomes` | `command_exit`, `test_observation` | `junit-outcomes/v2 @ [run_id, policy_sha256]` |
 | `replay` | `replay_step`, `vector_case` | `behavioral-replay/v2 @ [run_id, policy_sha256]` |
 | `faults` | `fault_history`, `fault_final_state` | `fault-schedules/v2 @ [run_id, policy_sha256]` |

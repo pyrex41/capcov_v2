@@ -18,6 +18,7 @@ OBSERVE_HAR = producer_identity("observe", "har-v2", CODE)
 OBSERVE_CLI = producer_identity("observe", "cli-v2", CODE)
 OBSERVE_RPC = producer_identity("observe", "rpc-v2", CODE)
 OBSERVE_BRANCH = producer_identity("observe", "branch-trace-v2", CODE)
+OBSERVE_OTLP = producer_identity("observe", "otlp-v2", CODE)
 
 _DEFAULT_SUFFIXES = {
     "go": (".go",),
@@ -1233,6 +1234,183 @@ def observe_branch_trace(data):
         except (KeyError, TypeError, ValueError):
             blind.append(["unclassified-branch-trace-entry", None, f"line:{lineno}"])
     return facts, blind
+
+
+# OTLP/JSON (opentelemetry-proto ExportTraceServiceRequest, as the OpenTelemetry Collector file exporter writes it:
+# one request object per line). Only SERVER spans name surfaces; client and internal spans describe how a request
+# was served and stay out of the envelope. HTTP status maps to the gRPC codes per
+# https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md when an RPC span carries no status of its own.
+SPAN_KIND_SERVER = 2
+_OTLP_GRPC_CODES = {
+    0: "OK", 1: "CANCELLED", 2: "UNKNOWN", 3: "INVALID_ARGUMENT", 4: "DEADLINE_EXCEEDED", 5: "NOT_FOUND",
+    6: "ALREADY_EXISTS", 7: "PERMISSION_DENIED", 8: "RESOURCE_EXHAUSTED", 9: "FAILED_PRECONDITION", 10: "ABORTED",
+    11: "OUT_OF_RANGE", 12: "UNIMPLEMENTED", 13: "INTERNAL", 14: "UNAVAILABLE", 15: "DATA_LOSS", 16: "UNAUTHENTICATED",
+}
+_OTLP_HTTP_TO_RPC = {400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND"}
+
+
+def _otlp_value(value):
+    if not isinstance(value, dict) or len(value) != 1:
+        raise ValueError("OTLP AnyValue must hold exactly one field")
+    (kind, inner), = value.items()
+    if kind == "stringValue" and isinstance(inner, str):
+        return inner
+    if kind == "intValue":
+        # proto3 JSON encodes int64 as a decimal string; numbers are accepted too.
+        if type(inner) is int:
+            return inner
+        if isinstance(inner, str) and re.fullmatch(r"-?[0-9]{1,19}", inner):
+            return int(inner)
+        raise ValueError("invalid OTLP intValue")
+    if kind == "boolValue" and type(inner) is bool:
+        return inner
+    if kind == "doubleValue" and type(inner) in (int, float):
+        return inner
+    return None  # arrays, kvlists and bytes never name a surface
+
+
+def _otlp_attributes(rows):
+    if rows is None:
+        return {}
+    if not isinstance(rows, list):
+        raise ValueError("OTLP attributes must be a list")
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("key"), str):
+            raise ValueError("OTLP attribute must carry a string key")
+        out[row["key"]] = _otlp_value(row.get("value", {"stringValue": ""}))
+    return out
+
+
+def _otlp_requests(raw_text):
+    stripped = raw_text.strip()
+    if not stripped:
+        return []
+    try:
+        whole = parse(stripped.encode("utf-8"))
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return [(1, whole)]
+    requests = []
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            requests.append((lineno, parse(line.encode("utf-8"))))
+        except ValueError:
+            requests.append((lineno, None))
+    return requests
+
+
+def _otlp_rpc_status(attrs, http_status):
+    status = attrs.get("rpc.response.status_code")
+    if isinstance(status, str) and status:
+        return status
+    code = attrs.get("rpc.grpc.status_code")
+    if type(code) is int:
+        return _OTLP_GRPC_CODES.get(code)
+    if type(http_status) is int:
+        if 200 <= http_status <= 399:
+            return "OK"
+        return _OTLP_HTTP_TO_RPC.get(http_status)
+    return None
+
+
+def observe_otlp(data, service, *, ignore_paths=(), ignore_statuses=()):
+    """Surfaces exercised by one service, from its SERVER spans.
+
+    HTTP surfaces use ``url.path`` (or the older ``http.target``), never ``http.route``: a router that dispatches below a
+    catch-all reports the same route for every request. A span that carries ``rpc.service`` and ``rpc.method`` names an
+    ``rpc`` surface instead, so a single command endpoint can be observed per operation.
+    """
+    if not isinstance(service, str) or not service:
+        raise ValueError("OTLP observation requires a service name")
+    ignored = []
+    for pattern in ignore_paths:
+        pattern = normalize_ignore_pattern(pattern)
+        patterns = [pattern]
+        if pattern.endswith("/**"):
+            patterns.append(pattern[:-3] or "/")
+        ignored.extend(re.compile(translate(p, recursive=True, include_hidden=True, seps="/")) for p in patterns)
+    raw_text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
+    facts, blind = [], []
+    for lineno, request in _otlp_requests(raw_text):
+        where = f"line:{lineno}"
+        try:
+            if not isinstance(request, dict):
+                raise ValueError("OTLP line must be a JSON object")
+            resource_spans = request.get("resourceSpans", [])
+            if not isinstance(resource_spans, list):
+                raise ValueError("resourceSpans must be a list")
+            for rs in resource_spans:
+                if not isinstance(rs, dict):
+                    raise ValueError("resourceSpans entry must be an object")
+                resource = _otlp_attributes((rs.get("resource") or {}).get("attributes"))
+                if resource.get("service.name") != service:
+                    continue
+                scope_spans = rs.get("scopeSpans", [])
+                if not isinstance(scope_spans, list):
+                    raise ValueError("scopeSpans must be a list")
+                for ss in scope_spans:
+                    spans = ss.get("spans", []) if isinstance(ss, dict) else None
+                    if not isinstance(spans, list):
+                        raise ValueError("spans must be a list")
+                    for span in spans:
+                        _observe_otlp_span(span, ignored, ignore_statuses, facts, blind, where)
+        except (KeyError, TypeError, ValueError):
+            blind.append(["unclassified-otlp-entry", None, where])
+    return evidence._ordered(facts), evidence._ordered(blind)
+
+
+def _observe_otlp_span(span, ignored, ignore_statuses, facts, blind, where):
+    if not isinstance(span, dict):
+        raise ValueError("span must be an object")
+    kind = span.get("kind")
+    if kind not in (SPAN_KIND_SERVER, "SPAN_KIND_SERVER"):
+        return
+    attrs = _otlp_attributes(span.get("attributes"))
+    http_status = attrs.get("http.response.status_code", attrs.get("http.status_code"))
+    rpc_service, rpc_method = attrs.get("rpc.service"), attrs.get("rpc.method")
+    if isinstance(rpc_service, str) and rpc_service and isinstance(rpc_method, str) and rpc_method:
+        ident = surface("rpc", rpc_service, rpc_method, template=False)
+        status = _otlp_rpc_status(attrs, http_status)
+        if status in ("OK",):
+            facts.append({"rel": "runtime_surface", "args": [ident, "OK"]})
+        elif status in evidence.RPC_NEGATIVE_STATUSES:
+            facts.append({"rel": "runtime_negative_surface", "args": [ident, status]})
+        else:
+            blind.append(["unsuccessful-otlp-span", ident, _clean_single_line(status) if status else None])
+        return
+    method = attrs.get("http.request.method", attrs.get("http.method"))
+    path = attrs.get("url.path")
+    if not isinstance(path, str) or not path:
+        target = attrs.get("http.target")
+        path = urlsplit(target).path if isinstance(target, str) and target else None
+    if not isinstance(method, str) or not method or not path:
+        blind.append(["unclassified-otlp-span", None, where])
+        return
+    ident = surface("http", method, path, template=False)
+    if any(pattern.fullmatch(ident[2]) for pattern in ignored):
+        return
+    if type(http_status) is not int:
+        blind.append(["unclassified-otlp-span", ident, where])
+        return
+    if http_status in ignore_statuses:
+        return
+    if 200 <= http_status <= 399:
+        facts.append({"rel": "runtime_surface", "args": [ident, http_status]})
+    elif 400 <= http_status <= 499:
+        facts.append({"rel": "runtime_negative_surface", "args": [ident, http_status]})
+    elif 500 <= http_status <= 599:
+        blind.append(["server-error-otlp-span", ident, http_status])
+    else:
+        blind.append(["unsuccessful-otlp-span", ident, http_status if http_status > 0 else None])
+
+
+def otlp_witness(run_id, service):
+    return {"rel": "runtime_surface", "scope_args": [run_id, service], "predicate": "otlp-trace/v2"}
 
 
 def branch_trace_witness(binding):

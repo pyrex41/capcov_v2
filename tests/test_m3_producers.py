@@ -375,6 +375,99 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(witness["predicate"], "branch-trace/v2")
 
 
+def _otlp_line(service, spans, scope="test"):
+    return json.dumps({"resourceSpans": [{
+        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+        "scopeSpans": [{"scope": {"name": scope}, "spans": spans}],
+    }]})
+
+
+def _otlp_span(kind, **attrs):
+    rows = []
+    for key, value in attrs.items():
+        key = key.replace("__", ".")
+        if isinstance(value, bool):
+            rows.append({"key": key, "value": {"boolValue": value}})
+        elif isinstance(value, int):
+            rows.append({"key": key, "value": {"intValue": str(value)}})
+        else:
+            rows.append({"key": key, "value": {"stringValue": value}})
+    return {"traceId": "0" * 32, "spanId": "1" * 16, "name": "span", "kind": kind, "attributes": rows}
+
+
+class ObserveOtlpTests(unittest.TestCase):
+    def test_server_spans_name_http_and_rpc_surfaces(self):
+        server, client = 2, 3
+        log = "\n".join([
+            _otlp_line("notes-go", [
+                # http.route is "/" for a catch-all router; the path comes from url.path.
+                _otlp_span(server, http__request__method="GET", url__path="/notes", http__route="/",
+                           http__response__status_code=200),
+                _otlp_span(server, http__method="DELETE", http__target="/notes/7?force=1", http__status_code=404),
+                _otlp_span(server, http__request__method="GET", url__path="/boom", http__response__status_code=503),
+                _otlp_span(server, http__request__method="GET", url__path="/health/live", http__response__status_code=200),
+                _otlp_span(server, http__request__method="GET", url__path="/teapot", http__response__status_code=418),
+                _otlp_span(client, http__request__method="GET", url__path="/upstream", http__response__status_code=200),
+                _otlp_span("SPAN_KIND_INTERNAL", db__system="mysql"),
+            ]),
+            _otlp_line("notes-ref", [
+                _otlp_span(server, http__request__method="POST", url__path="/api/command", rpc__system="notes",
+                           rpc__service="command", rpc__method="issue", http__response__status_code=200),
+                _otlp_span(server, http__request__method="POST", url__path="/api/command", rpc__system="notes",
+                           rpc__service="command", rpc__method="role", http__response__status_code=403),
+                _otlp_span(server, rpc__service="command", rpc__method="task",
+                           rpc__response__status_code="FAILED_PRECONDITION", http__response__status_code=409),
+                _otlp_span(server, rpc__service="command", rpc__method="job", http__response__status_code=409),
+            ]),
+            _otlp_line("other", [_otlp_span(server, http__request__method="GET", url__path="/x",
+                                            http__response__status_code=200)]),
+            "{not json",
+        ])
+        facts, blind = producers.observe_otlp(log, "notes-go", ignore_paths=["/health/**"], ignore_statuses=[418])
+        evidence.validate_rows("observe", facts, [], blind)
+        self.assertEqual(facts, [
+            {"rel": "runtime_negative_surface", "args": [["http", "DELETE", "/notes/7"], 404]},
+            {"rel": "runtime_surface", "args": [["http", "GET", "/notes"], 200]},
+        ])
+        self.assertEqual(blind, [
+            ["server-error-otlp-span", ["http", "GET", "/boom"], 503],
+            ["unclassified-otlp-entry", None, "line:4"],
+        ])
+
+        facts, blind = producers.observe_otlp(log, "notes-ref")
+        evidence.validate_rows("observe", facts, [], blind)
+        self.assertEqual(facts, [
+            {"rel": "runtime_surface", "args": [["rpc", "command", "issue"], "OK"]},
+            {"rel": "runtime_negative_surface", "args": [["rpc", "command", "role"], "PERMISSION_DENIED"]},
+            {"rel": "runtime_negative_surface", "args": [["rpc", "command", "task"], "FAILED_PRECONDITION"]},
+        ])
+        # A 409 with no RPC status of its own has no gRPC equivalent in the admitted set: unresolved, never a pass.
+        self.assertIn(["unsuccessful-otlp-span", ["rpc", "command", "job"], None], blind)
+
+    def test_witness_scope_and_whole_document(self):
+        doc = _otlp_line("svc", [_otlp_span(2, http__request__method="GET", url__path="/a",
+                                            http__response__status_code=204)])
+        facts, blind = producers.observe_otlp(json.dumps(json.loads(doc), indent=2), "svc")
+        self.assertEqual(blind, [])
+        witness = producers.otlp_witness("b" * 64, "svc")
+        evidence.validate_rows("observe", facts, [witness], blind)
+        self.assertEqual(witness["predicate"], "otlp-trace/v2")
+        with self.assertRaises(ValueError):
+            evidence.validate_rows("observe", facts, [producers.otlp_witness("b" * 64, "")], blind)
+        with self.assertRaises(ValueError):
+            producers.observe_otlp(doc, "")
+
+    def test_malformed_attributes_are_unresolved_not_dropped(self):
+        bad = json.dumps({"resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "svc"}}]},
+            "scopeSpans": [{"spans": [{"kind": 2, "attributes": [{"key": "http.response.status_code",
+                                                                    "value": {"intValue": "12x"}}]}]}],
+        }]})
+        facts, blind = producers.observe_otlp(bad, "svc")
+        self.assertEqual(facts, [])
+        self.assertEqual(blind, [["unclassified-otlp-entry", None, "line:1"]])
+
+
 class ScipAndEnvironmentTests(unittest.TestCase):
     def test_order_independent_relations_sha256_and_multi_hop_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:

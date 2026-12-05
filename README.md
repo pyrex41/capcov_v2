@@ -23,7 +23,7 @@ Global flags: `capcov [--version] [--config PATH] [--target DIR] [--fixture-root
 | Command | Purpose |
 | --- | --- |
 | `discover` | Snapshot target sources, build `[runtime]` binary if configured, and publish `static.json` (plus `contract.json`). |
-| `observe` | Ingest `--har`, `--capture`, `--cli`, `--rpc`, and `--branch-trace` (with optional `--serve`) into `observe.json`. |
+| `observe` | Ingest `--har`, `--capture`, `--cli`, `--rpc`, `--branch-trace`, and `--otlp` (OpenTelemetry Collector OTLP/JSON), with optional `--serve`, into `observe.json`. |
 | `outcomes` | Run configured test suite (`CAPCOV_JUNIT`), seal `outcomes.json`, and adjudicate via `judge-role`. |
 | `replay` | Execute `[replay.journeys]`, `[replay.cases]`, `[vectors]`, and `[flows]` journeys (with optional `--serve`) into `replay.json`. |
 | `flows` | Plan bounded EFSM prerequisite journeys (`--out`, `--execute`) and detect unreachable guarded transitions. |

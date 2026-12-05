@@ -98,6 +98,40 @@ def _validate_observe_spec(observe_spec, *, has_observe_plugin):
     return expected_origin, ignore_paths, ignore_statuses
 
 
+def _validate_otlp_spec(otlp_spec, *, has_observe_plugin):
+    if otlp_spec is None:
+        return None
+    if not isinstance(otlp_spec, dict):
+        raise ValueError("[otlp] must be a table")
+    if has_observe_plugin:
+        raise ValueError("[otlp] requires built-in observation")
+    unknown = set(otlp_spec) - {"service", "complete", "log", "ignore_paths", "ignore_statuses"}
+    if unknown:
+        raise ValueError(f"[otlp] contains unknown keys: {sorted(unknown)}")
+    service = otlp_spec.get("service")
+    if not isinstance(service, str) or not service or any(c.isspace() for c in service):
+        raise ValueError("otlp.service must be a nonempty service.name without whitespace")
+    if "complete" in otlp_spec and type(otlp_spec["complete"]) is not bool:
+        raise ValueError("otlp.complete must be a boolean")
+    if "log" in otlp_spec and (not isinstance(otlp_spec["log"], str) or not otlp_spec["log"]):
+        raise ValueError("otlp.log must be a fixture-relative path")
+    ignore_paths = otlp_spec.get("ignore_paths", [])
+    if not isinstance(ignore_paths, list) or any(not isinstance(p, str) for p in ignore_paths):
+        raise ValueError("otlp.ignore_paths must be a list of path patterns starting with '/'")
+    ignore_statuses = otlp_spec.get("ignore_statuses", [])
+    if not isinstance(ignore_statuses, list) or any(
+        type(s) is not int or not 400 <= s <= 599 for s in ignore_statuses
+    ):
+        raise ValueError("otlp.ignore_statuses must be a list of 4xx/5xx HTTP status integers")
+    return {
+        "service": service,
+        "complete": otlp_spec.get("complete", False),
+        "log": otlp_spec.get("log"),
+        "ignore_paths": [surfaces.normalize_ignore_pattern(p) for p in ignore_paths],
+        "ignore_statuses": ignore_statuses,
+    }
+
+
 def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
     config_file, _, policy_sha256, config = _load_config(config_path)
 
@@ -167,6 +201,8 @@ def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
         observe_spec, has_observe_plugin=("observe" in plugin_specs)
     )
 
+    otlp_spec = _validate_otlp_spec(config.get("otlp"), has_observe_plugin=("observe" in plugin_specs))
+
     # Validate FODA profile early if [features] is configured or --profile is given
     validated_foda = features.validate_profile(config.get("features"), profile=profile)
 
@@ -184,6 +220,7 @@ def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
         "expected_origin": expected_origin,
         "ignore_paths": ignore_paths,
         "ignore_statuses": ignore_statuses,
+        "otlp": otlp_spec,
         "openapi": openapi,
         "openspec": openspec,
         "recovery": recovery,
@@ -203,6 +240,7 @@ def _build_issuers(plugin_specs, *, has_openapi, has_openspec):
             producers.OBSERVE_CLI,
             producers.OBSERVE_RPC,
             producers.OBSERVE_BRANCH,
+            producers.OBSERVE_OTLP,
         ],
         "outcomes": [outcomes.ISSUER],
         "replay": [replay.ISSUER],
@@ -536,6 +574,16 @@ def _run_observe(args, proj, work_root, key):
             bt_path = evidence.confine_path(bt_root, bt_rel, must_exist=True)
             branch_bytes = evidence._read_regular_nofollow(bt_path)
 
+        otlp_bytes = None
+        otlp_spec = proj["otlp"]
+        if args.otlp is not None:
+            if otlp_spec is None:
+                raise ValueError("configure [otlp] before using --otlp")
+            otlp_bytes = evidence._read_regular_nofollow(args.otlp)
+        elif otlp_spec is not None and otlp_spec["log"] is not None:
+            otlp_path = evidence.confine_path(fixture_root, otlp_spec["log"], must_exist=True)
+            otlp_bytes = evidence._read_regular_nofollow(otlp_path)
+
         if "observe" in plugin_specs:
             p_spec = plugin_specs["observe"]
             p_issuer = plugin.identity("observe", p_spec)
@@ -558,7 +606,7 @@ def _run_observe(args, proj, work_root, key):
                 art_key, art_bytes = "rpc_log", rpc_bytes
                 artifacts.append(("rpc", rpc_bytes))
             else:
-                raise ValueError("observe requires --har, --capture, --cli, or --rpc")
+                raise ValueError("observe requires --har, --capture, --cli, --rpc, or --otlp")
             body = plugin.collect(
                 p_spec,
                 p_issuer,
@@ -635,9 +683,21 @@ def _run_observe(args, proj, work_root, key):
                 all_blind.extend(b_blind)
                 if not b_blind:
                     all_closed.append(producers.branch_trace_witness(binding))
+            if otlp_bytes is not None:
+                artifacts.append(("otlp", otlp_bytes))
+                o_facts, o_blind = producers.observe_otlp(
+                    otlp_bytes,
+                    otlp_spec["service"],
+                    ignore_paths=otlp_spec["ignore_paths"],
+                    ignore_statuses=otlp_spec["ignore_statuses"],
+                )
+                all_facts.extend(o_facts)
+                all_blind.extend(o_blind)
+                if otlp_spec["complete"] and not o_blind:
+                    all_closed.append(producers.otlp_witness(run_id, otlp_spec["service"]))
 
         if not artifacts:
-            raise ValueError("observe requires --har, --capture, --cli, or --rpc")
+            raise ValueError("observe requires --har, --capture, --cli, --rpc, or --otlp")
         if all_blind:
             all_closed = []
 
@@ -1289,6 +1349,7 @@ def build_parser():
     observe_p.add_argument("--cli", type=Path)
     observe_p.add_argument("--rpc", type=Path)
     observe_p.add_argument("--branch-trace", type=Path)
+    observe_p.add_argument("--otlp", type=Path)
     observe_p.add_argument("--serve", action="store_true")
     observe_p.add_argument("--capture", nargs=argparse.REMAINDER)
 

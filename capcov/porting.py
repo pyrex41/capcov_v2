@@ -337,6 +337,10 @@ def judgment_scopes(config, binding, work_root, key, envelopes, *, scip_snapshot
     if "rpc" in config:
         observe_scopes.append(["rpc-capture/v2", [run_id, config["rpc"]["authority"]]])
 
+    otlp_cfg = config.get("otlp")
+    if isinstance(otlp_cfg, dict) and isinstance(otlp_cfg.get("service"), str):
+        observe_scopes.append(["otlp-trace/v2", [run_id, otlp_cfg["service"]]])
+
     has_branch_witness = any(
         row["predicate"] == "branch-trace/v2" for row in envelopes["observe"]["closed"]
     )
@@ -687,6 +691,10 @@ def _complete_transports(witnesses, binding, config, origin):
         if len(scope) == 2 and scope[0] == run_id:
             if rpc_authority is None or scope[1] == rpc_authority:
                 complete.add("rpc")
+    otlp_service = (config or {}).get("otlp", {}).get("service")
+    for scope in witnesses.get("otlp-trace/v2", ()):
+        if len(scope) == 2 and scope[0] == run_id and (otlp_service is None or scope[1] == otlp_service):
+            complete.update({"http", "rpc"})
     return complete
 
 

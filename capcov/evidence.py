@@ -81,6 +81,7 @@ ALLOWED_WITNESSES = {
         ("runtime_surface", "har-capture/v2"),
         ("runtime_surface", "cli-transcript/v2"),
         ("runtime_surface", "rpc-capture/v2"),
+        ("runtime_surface", "otlp-trace/v2"),
         ("runtime_branch", "branch-trace/v2"),
     },
     "outcomes": {

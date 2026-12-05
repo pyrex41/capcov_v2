@@ -359,6 +359,112 @@ class Phase1HoldoutAndPolymorphicTests(unittest.TestCase):
             )
 
 
+class OtlpObserveTests(unittest.TestCase):
+    def _project(self, root, otlp_toml):
+        src = root / "src"
+        src.mkdir()
+        (src / "app.py").write_text(
+            'def http_route(p, fn): pass\n'
+            'def rpc_ep(svc, meth, fn): pass\n'
+            'def get_notes(): pass\n'
+            'def archive(): pass\n'
+            'def purge(): pass\n'
+            'http_route("GET /notes/{id}", get_notes)\n'
+            'rpc_ep("command", "archive", archive)\n'
+            'rpc_ep("command", "purge", purge)\n',
+            encoding="utf-8",
+        )
+        config = root / "capcov.toml"
+        config.write_text(
+            '[capcov]\nsource = "src"\n\n'
+            '[[adapters]]\nname = "py-http"\nsurface_kind = "http"\nlanguage = "python"\nglobs = ["*.py"]\n'
+            'suffixes = [".py"]\n'
+            'query = """(call function: (identifier) @f (#eq? @f "http_route") arguments: (argument_list (string) @path . (identifier) @handler)) @route"""\n\n'
+            '[[adapters]]\nname = "py-rpc"\nsurface_kind = "rpc"\nlanguage = "python"\nglobs = ["*.py"]\n'
+            'suffixes = [".py"]\n'
+            'query = """(call function: (identifier) @f (#eq? @f "rpc_ep") arguments: (argument_list (string) @service . (string) @method . (identifier) @handler)) @route"""\n\n'
+            + otlp_toml,
+            encoding="utf-8",
+        )
+        return config
+
+    def _spans(self, root, *spans):
+        path = root / "spans.jsonl"
+        lines = []
+        for service, kind, attrs in spans:
+            rows = [{"key": k, "value": ({"intValue": str(v)} if isinstance(v, int) else {"stringValue": v})}
+                    for k, v in attrs.items()]
+            lines.append(json.dumps({"resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+                "scopeSpans": [{"spans": [{"kind": kind, "attributes": rows}]}],
+            }]}))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_complete_otlp_capture_closes_http_and_rpc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = self._project(root, '[otlp]\nservice = "svc"\ncomplete = true\n')
+            spans = self._spans(
+                root,
+                ("svc", 2, {"http.request.method": "GET", "url.path": "/notes/41", "http.route": "/",
+                            "http.response.status_code": 200}),
+                ("svc", 2, {"rpc.service": "command", "rpc.method": "archive", "http.response.status_code": 200}),
+                ("svc", 3, {"rpc.service": "command", "rpc.method": "purge", "http.response.status_code": 200}),
+                ("elsewhere", 2, {"rpc.service": "command", "rpc.method": "purge", "http.response.status_code": 200}),
+            )
+            work = root / "work"
+            _cli(config, work, "discover")
+            observed = _cli(config, work, "observe", "--otlp", spans)
+            self.assertIsNotNone(observed)
+            envelope = json.loads((work / "observe.json").read_text())
+            self.assertIn(
+                {"rel": "runtime_surface", "scope_args": [envelope["binding"]["run_id"], "svc"],
+                 "predicate": "otlp-trace/v2"},
+                envelope["closed"],
+            )
+            report = _cli(config, work, "gate", status=1)
+            cells = {f["surface"]: f["cell"] for f in report["findings"]}
+            # The CLIENT span and the other service's server span do not exercise command/purge.
+            self.assertEqual(cells, {
+                "GET /notes/{param}": "both",
+                "rpc:command/archive": "both",
+                "rpc:command/purge": "static_only",
+            })
+
+    def test_incomplete_or_failing_capture_leaves_missing_surfaces_unresolved(self):
+        for otlp_toml, extra in (
+            ('[otlp]\nservice = "svc"\n', ()),
+            ('[otlp]\nservice = "svc"\ncomplete = true\n',
+             (("svc", 2, {"http.request.method": "GET", "url.path": "/boom", "http.response.status_code": 500}),)),
+        ):
+            with self.subTest(otlp_toml=otlp_toml), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = self._project(root, otlp_toml)
+                spans = self._spans(
+                    root,
+                    ("svc", 2, {"rpc.service": "command", "rpc.method": "archive", "http.response.status_code": 200}),
+                    *extra,
+                )
+                work = root / "work"
+                _cli(config, work, "discover")
+                _cli(config, work, "observe", "--otlp", spans)
+                envelope = json.loads((work / "observe.json").read_text())
+                self.assertEqual(envelope["closed"], [])
+                report = _cli(config, work, "check")
+                cells = {f["surface"]: f["cell"] for f in report["findings"]}
+                self.assertNotEqual(cells.get("rpc:command/purge"), "static_only")
+
+    def test_otlp_flag_requires_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = self._project(root, '[observe]\norigin = "http://127.0.0.1:8080"\n')
+            spans = self._spans(root)
+            work = root / "work"
+            _cli(config, work, "discover")
+            _cli(config, work, "observe", "--otlp", spans, status=2)
+
+
 class Phase3StaticGraphAndBranchesTests(unittest.TestCase):
     def test_multihop_scip_config_recovered_forbid_reach_isolation_and_slicing(self):
         with tempfile.TemporaryDirectory() as tmp:
