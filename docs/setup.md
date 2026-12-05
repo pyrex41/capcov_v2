@@ -77,6 +77,7 @@ Pinned producer plugins run as trusted verifier extensions. If one executes targ
 - **OpenTelemetry traces (`--otlp` or `[otlp].log`):** OTLP/JSON `ExportTraceServiceRequest` objects, one per line as the OpenTelemetry Collector `file` exporter writes them (a single pretty-printed request is also accepted). Configure `[otlp]` with `service` (the `service.name` to read), optional `complete = true`, `ignore_paths` and `ignore_statuses`. Only SERVER spans of that service name surfaces:
   - a span with `rpc.service` and `rpc.method` is an `rpc` surface, with status from `rpc.response.status_code`, else `rpc.grpc.status_code`, else the HTTP status (2xx/3xx `OK`, 400/401/403/404 to their gRPC codes; anything else `unresolved`);
   - otherwise it is an `http` surface from `http.request.method` (or `http.method`) and `url.path` (or `http.target`). `http.route` is never used: a router that dispatches below a catch-all reports one route for every request.
+  - `ignore_paths` match the request's `url.path` and `ignore_statuses` its HTTP status, for `rpc` spans too.
   - 5xx, malformed lines and unreadable attributes are `unresolved`. Client and internal spans (SQL, cache, outbound calls) never name surfaces.
   With `complete = true` and nothing unresolved, the run issues `otlp-trace/v2 @ [run_id, service]`, which closes both `http` and `rpc` surfaces for the gate. Export with an always-on sampler before claiming completeness: a ratio sampler drops requests.
 

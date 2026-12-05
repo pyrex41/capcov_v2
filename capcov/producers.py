@@ -1375,6 +1375,15 @@ def _observe_otlp_span(span, ignored, ignore_statuses, facts, blind, where):
     rpc_service, rpc_method = attrs.get("rpc.service"), attrs.get("rpc.method")
     if isinstance(rpc_service, str) and rpc_service and isinstance(rpc_method, str) and rpc_method:
         ident = surface("rpc", rpc_service, rpc_method, template=False)
+        # The ignore filters name the HTTP request that carried the call, whatever surface it names.
+        carrier = attrs.get("url.path")
+        if not isinstance(carrier, str) or not carrier:
+            target = attrs.get("http.target")
+            carrier = urlsplit(target).path if isinstance(target, str) and target else None
+        if carrier and any(pattern.fullmatch(carrier) for pattern in ignored):
+            return
+        if type(http_status) is int and http_status in ignore_statuses:
+            return
         status = _otlp_rpc_status(attrs, http_status)
         if status in ("OK",):
             facts.append({"rel": "runtime_surface", "args": [ident, "OK"]})

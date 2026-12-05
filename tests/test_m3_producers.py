@@ -444,6 +444,24 @@ class ObserveOtlpTests(unittest.TestCase):
         # A 409 with no RPC status of its own has no gRPC equivalent in the admitted set: unresolved, never a pass.
         self.assertIn(["unsuccessful-otlp-span", ["rpc", "command", "job"], None], blind)
 
+    def test_ignore_filters_apply_to_rpc_spans(self):
+        server = 2
+        log = _otlp_line("notes-ref", [
+            _otlp_span(server, http__request__method="GET", url__path="/api/doc/1", rpc__service="app",
+                       rpc__method="document", rpc__response__status_code="UNAVAILABLE",
+                       http__response__status_code=503),
+            _otlp_span(server, http__request__method="GET", url__path="/internal/x", rpc__service="app",
+                       rpc__method="probe", http__response__status_code=500),
+            _otlp_span(server, http__request__method="GET", url__path="/api/doc/2", rpc__service="app",
+                       rpc__method="document", http__response__status_code=200),
+        ])
+        facts, blind = producers.observe_otlp(log, "notes-ref", ignore_paths=["/internal/**"], ignore_statuses=[503])
+        self.assertEqual(facts, [{"rel": "runtime_surface", "args": [["rpc", "app", "document"], "OK"]}])
+        self.assertEqual(blind, [])
+        # Without the filters both failures stay unresolved.
+        _, blind = producers.observe_otlp(log, "notes-ref")
+        self.assertEqual(len(blind), 2)
+
     def test_witness_scope_and_whole_document(self):
         doc = _otlp_line("svc", [_otlp_span(2, http__request__method="GET", url__path="/a",
                                             http__response__status_code=204)])
