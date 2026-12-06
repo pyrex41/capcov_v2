@@ -5,13 +5,13 @@ Consider `POST /notes/{id}/archive`. The source tells CapCov where that route is
 ## From inputs to a report
 
 1. **Discover (`discover`).** CapCov snapshots files inside `--target`, runs Tree-sitter surface/branch/call/store discovery (plus optional SCIP resolution and Python config recovery), optionally builds `[runtime]` into `<work>/runtime/service`, and inventories `[contract.openapi]` / `[contract.openspec]` declarations.
-2. **Observe (`observe`).** CapCov ingests HTTP HARs (`--har` / `--capture`), CLI transcripts (`--cli`), RPC JSONL logs (`--rpc`), and runtime branch traces (`--branch-trace`), optionally supervising the staged `[runtime]` binary via `--serve`.
+2. **Observe (`observe`).** CapCov ingests HTTP HARs (`--har` / `--capture`), CLI transcripts (`--cli`), RPC JSONL logs (`--rpc`), OpenTelemetry traces (`--otlp`, OTLP/JSON from the Collector `file` exporter), and runtime branch traces (`--branch-trace`), optionally supervising the staged `[runtime]` binary via `--serve`.
 3. **Supplemental evidence (`outcomes`, `replay`, `flows`, `faults`).** JUnit outcomes, multi-step stateful journeys & boundary vectors, EFSM flow plans, and deterministic fault/crash schedules publish signed `capcov-evidence/v2` envelopes.
 4. **Judge (`check`, `explain`, `gate`).** Python verifies run tickets, snapshots, and HMAC envelopes, then submits a single `judge-v2` request to `kernel/worker.shen`. **100% of adjudication lives in Shen.**
 
 ```text
 Source + contracts + policy ── discover ── static.json / contract.json ──┐
-Traffic (HAR / CLI / RPC)   ── observe  ── observe.json                 ──┼── judge-v2 (worker.shen) ── check / explain / gate
+Traffic (HAR/CLI/RPC/OTLP) ── observe  ── observe.json                 ──┼── judge-v2 (worker.shen) ── check / explain / gate
 JUnit / Replay / Faults     ── collect  ── outcomes/replay/faults.json  ──┘
 ```
 

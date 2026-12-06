@@ -37,7 +37,7 @@ Global flags: `capcov [--version] [--config PATH] [--target DIR] [--fixture-root
 ## Documentation
 
 - [Start with the notes API](docs/guide.md): discover routes, observe HARs, and run stateful `--serve` journeys.
-- [Set up your service](docs/setup.md): configure adapters, three-root confinement, `--serve`, SCIP, and `[plugins.*]`.
+- [Set up your service](docs/setup.md): configure adapters, three-root confinement, `--serve`, runtime observation (HAR, CLI, RPC, OpenTelemetry), SCIP, `[plugins.*]`, and the [limits on large targets](docs/setup.md#7-limits-on-large-targets).
 - [How it works](docs/how-it-works.md): polymorphic surface reconciliation, graph closure, and rule authority invariants.
 - [Add checks and porting governance](docs/checks.md): OpenAPI/OpenSpec parity, stateful journeys, EFSM flows, differential porting, fault schedules, FODA, and 3-tier claims.
 - [Evidence and worker protocol](docs/evidence.md): `capcov-evidence/v2`, `capcov-producer/v2`, `capcov-expectations/v2`, and `judge-v2` / `judge-role`.

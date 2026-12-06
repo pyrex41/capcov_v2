@@ -81,6 +81,37 @@ Pinned producer plugins run as trusted verifier extensions. If one executes targ
   - 5xx, malformed lines and unreadable attributes are `unresolved`. Client and internal spans (SQL, cache, outbound calls) never name surfaces.
   With `complete = true` and nothing unresolved, the run issues `otlp-trace/v2 @ [run_id, service]`, which closes both `http` and `rpc` surfaces for the gate. Export with an always-on sampler before claiming completeness: a ratio sampler drops requests.
 
+  `complete = true` is a claim you make, not one CapCov can check. Before setting it, confirm the service ran with an always-on sampler (`OTEL_TRACES_SAMPLER=always_on`; many SDKs and services default to a ratio), that every request the driver sent has a SERVER span, and that the exporter reported no failed exports. Stop the Collector before reading the file so it flushes.
+
+  ```toml
+  [otlp]
+  service = "notes-api"          # resource service.name to read
+  complete = true                # only after the checks above
+  ignore_paths = ["/healthz"]    # matched against url.path, for rpc spans too
+  ignore_statuses = [503]        # matched against the HTTP status, for rpc spans too
+  # log = "traces.jsonl"         # or pass --otlp PATH to observe
+  ```
+
+  A minimal Collector for local capture (OTLP over HTTP on `127.0.0.1:4318`, one JSON request per line):
+
+  ```yaml
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+  exporters:
+    file:
+      path: /out/spans.jsonl
+  service:
+    pipelines:
+      traces:
+        receivers: [otlp]
+        exporters: [file]
+  ```
+
+  To name an `rpc` surface per operation on a single command endpoint, set `rpc.service` and `rpc.method` on the SERVER span, and `rpc.response.status_code` to a gRPC status name. A status outside `OK` and the admitted client errors (`INVALID_ARGUMENT`, `NOT_FOUND`, `ALREADY_EXISTS`, `PERMISSION_DENIED`, `UNAUTHENTICATED`, `FAILED_PRECONDITION`) is unresolved.
+
 ## 5. SCIP index resolution (`[scip]`)
 
 Export a SCIP index as JSON (`scip print --json`) for the exact `source_sha256`:
@@ -104,3 +135,25 @@ In autonomous or holdout CI workflows, isolate target execution as described abo
 | `0` | `gate` passed, `outcomes`/`replay`/`faults` passed, or non-gating command succeeded. |
 | `1` | `gate`, `outcomes`, `replay`, or `faults` failed. |
 | `2` | Operational failure (`{"operational_failure": "..."}` on stderr). |
+
+## 7. Limits on large targets
+
+Two fixed limits bound how much a single run can judge. Both fail with exit status `2`, not with a wrong verdict.
+
+- **Worker frame: 1 MiB.** Each request to the Shen worker, sealed envelopes included, must fit in `1_048_576` bytes; otherwise you get `worker request exceeds frame limit`. On a large Go service the default AST call graph is usually what overflows it: one 800-route service produced about 9,000 `call_edge` facts, 4.6 MB of static evidence. If you only need surface coverage, turn the call graph off with a `call_query` that matches nothing:
+
+  ```toml
+  call_query = '((call_expression) @x (#eq? @x "__no_call_graph__"))'
+  ```
+
+  The handler text is stored once per surface, so capture `@handler` on a short node. A `func(w, r) { ... }` literal stores the whole body, sometimes several KB per surface. For `mux.HandleFunc("METHOD /path", ...)`, anchoring on the selector keeps each fact small:
+
+  ```
+  (call_expression
+    function: (selector_expression field: (field_identifier) @handler (#match? @handler "^Handle(Func)?$"))
+    arguments: (argument_list . (interpreted_string_literal) @path . (_) .))
+  ```
+
+- **Worker fuel: 100,000 steps.** `check`, `explain`, `gate` and the role judges run with a fixed budget (`DEFAULT_BUDGET` in `capcov/__main__.py`; `porting.py` uses the same value). Past a few hundred surfaces it runs out, and you get `worker inference budget exhausted`. No config key raises it yet.
+
+A registration built at run time (`method + " /path"`, `base + "/x"`) can't be read statically. A `candidate_query` reports each one as `unclassified-route-call`, and any such blind spot leaves `static-inventory/v2` unissued, so CapCov never calls the inventory complete while one remains.
