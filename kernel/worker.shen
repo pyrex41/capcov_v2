@@ -16,10 +16,10 @@
 (define cc.read-byte
   B -1 -> eof where (= (buffer.builder-length B) 0)
   B -1 -> (simple-error "truncated worker frame")
-  B 10 -> [ok (json.decode (buffer.finish B) [])]
+  B 10 -> [ok (json.decode (buffer.finish B) (cc.json-limits))]
   B _ -> (do (cc.drain-line (read-byte (stinput)))
              (simple-error "worker frame exceeds limit"))
-       where (>= (buffer.builder-length B) 1048576)
+       where (>= (buffer.builder-length B) (value *cc-frame-limit*))
   B N -> (cc.read-frame (buffer.append-byte! B N)))
 
 (define cc.spend
@@ -37,13 +37,13 @@
                     (thaw Run)))
 
 (define cc.serve
-  -> (let Frame (trap-error (cc.read-frame (buffer.builder 1048576))
+  -> (let Frame (trap-error (cc.read-frame (buffer.builder (value *cc-frame-limit*)))
                             (/. E [frame-error (error-to-string E)]))
        (cc.serve-frame Frame)))
 
 (define cc.serve-frame
   eof -> done
-  Frame -> (let Text (trap-error (json.stringify (cc.reply Frame) []) (/. E (cc.error-reply E)))
+  Frame -> (let Text (trap-error (json.stringify (cc.reply Frame) (cc.json-limits)) (/. E (cc.error-reply E)))
              (do (pr Text (stoutput))
                  (pr (n->string 10) (stoutput))
                  (cc.serve))))
@@ -59,7 +59,18 @@
 
 (define cc.main
   -> (do (set *cc-fuel* 0)
+         (set *cc-frame-limit* 1048576)
          (cc.serve)))
+
+\\ Frame limit: 1 MiB by default, raised per process by a ["limits" Bytes] request, never above 64 MiB.
+(define cc.json-limits
+  -> [[byte-limit (value *cc-frame-limit*)]])
+
+(define cc.set-frame-limit
+  Bytes -> (let N (trap-error (json.integer Bytes) (/. E -1))
+             (if (and (>= N 1048576) (<= N 67108864))
+                 (do (set *cc-frame-limit* N) ["ok" N])
+                 (simple-error "invalid worker limits"))))
 
 \\ ============================================================================
 \\ 2. Dictionaries, JSON Objects, Lists & String Validators
@@ -2659,6 +2670,7 @@
 
 (define cc.dispatch
   ["echo" Payload] -> ["ok" Payload]
+  ["limits" Bytes] -> (cc.set-frame-limit Bytes)
   ["judge-v2" Budget Scopes Envelopes Policy Query] ->
     (cc.run-budgeted Budget (freeze (cc.judge-v2 Scopes Envelopes Policy Query)))
   ["judge-role" Budget Role Scope Envelope RolePolicy] ->

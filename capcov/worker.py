@@ -8,7 +8,12 @@ import time
 
 from .evidence import canonical, parse
 
-MAX_FRAME = 1_048_576
+MAX_FRAME = 1_048_576          # default frame limit, and the floor
+FRAME_CEILING = 67_108_864     # 64 MiB: the most a [worker] table may ask for
+DEFAULT_BUDGET = 100_000
+BUDGET_CEILING = 1_000_000_000
+DEFAULT_TIMEOUT = 30
+TIMEOUT_CEILING = 3600
 JUDGE_ROLES = frozenset({"outcomes", "replay", "faults"})
 
 
@@ -19,9 +24,35 @@ class WorkerError(RuntimeError):
 WorkerFailure = WorkerError
 
 
+def limits(spec):
+    """Validate a policy's [worker] table: fuel budget, frame size and judge timeout, each bounded."""
+    if spec is None:
+        spec = {}
+    if not isinstance(spec, dict):
+        raise ValueError("[worker] must be a table")
+    unknown = set(spec) - {"budget", "frame_bytes", "timeout_seconds"}
+    if unknown:
+        raise ValueError(f"[worker] contains unknown keys: {sorted(unknown)}")
+
+    def bounded(key, default, low, high):
+        value = spec.get(key, default)
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"worker.{key} must be an integer in {low}..{high}")
+        return value
+
+    return {
+        "budget": bounded("budget", DEFAULT_BUDGET, 1, BUDGET_CEILING),
+        "frame_bytes": bounded("frame_bytes", MAX_FRAME, MAX_FRAME, FRAME_CEILING),
+        "timeout_seconds": bounded("timeout_seconds", DEFAULT_TIMEOUT, 1, TIMEOUT_CEILING),
+    }
+
+
 class Worker:
-    def __init__(self, executable=None):
+    def __init__(self, executable=None, *, frame_bytes=MAX_FRAME):
+        if type(frame_bytes) is not int or not MAX_FRAME <= frame_bytes <= FRAME_CEILING:
+            raise WorkerError("worker frame limit out of range")
         self.executable = executable or os.environ.get("CAPCOV_WORKER", "capcov-worker")
+        self.frame_bytes = frame_bytes
         self.process = None
 
     def _start(self):
@@ -40,6 +71,11 @@ class Worker:
             raise WorkerError(f"worker startup failed: {exc}") from exc
         os.set_blocking(self.process.stdin.fileno(), False)
         os.set_blocking(self.process.stdout.fileno(), False)
+        if self.frame_bytes != MAX_FRAME:
+            reply = self._exchange(memoryview(canonical(["limits", self.frame_bytes]) + b"\n"), 5, MAX_FRAME)
+            if reply != ["ok", self.frame_bytes]:
+                self.close()
+                raise WorkerError("worker refused frame limit")
 
     def close(self):
         process = self.process
@@ -49,7 +85,8 @@ class Worker:
         if process.poll() is None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
+                # macOS answers EPERM, not ESRCH, when every process left in the group is a zombie.
                 pass
             try:
                 process.kill()
@@ -71,7 +108,8 @@ class Worker:
     def __exit__(self, *exception):
         self.close()
 
-    def _exchange(self, frame, timeout):
+    def _exchange(self, frame, timeout, limit=None):
+        limit = self.frame_bytes if limit is None else limit
         deadline = time.monotonic() + timeout
         result = bytearray()
         with selectors.DefaultSelector() as selector:
@@ -102,7 +140,7 @@ class Worker:
                     if not data:
                         raise WorkerError("worker exited before replying")
                     result.extend(data)
-                    if len(result) > MAX_FRAME + 1:
+                    if len(result) > limit + 1:
                         raise WorkerError("worker response exceeds frame limit")
                     if b"\n" in data:
                         if result.count(b"\n") != 1 or result[-1] != 10:
@@ -116,7 +154,7 @@ class Worker:
             frame = canonical(request) + b"\n"
         except (TypeError, ValueError, RecursionError) as exc:
             raise WorkerError(f"invalid worker request JSON: {exc}") from exc
-        if len(frame) > MAX_FRAME + 1:
+        if len(frame) > self.frame_bytes + 1:
             raise WorkerError("worker request exceeds frame limit")
         if self.process is None or self.process.poll() is not None:
             self.close()

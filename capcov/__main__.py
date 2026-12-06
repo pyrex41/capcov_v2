@@ -25,9 +25,9 @@ from . import (
     scip,
     surfaces,
 )
+from . import worker as worker_module
 from .worker import Worker, WorkerFailure
 
-DEFAULT_BUDGET = 100_000
 
 
 def _load_config(config_path):
@@ -202,12 +202,14 @@ def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
     )
 
     otlp_spec = _validate_otlp_spec(config.get("otlp"), has_observe_plugin=("observe" in plugin_specs))
+    worker_limits = worker_module.limits(config.get("worker"))
 
     # Validate FODA profile early if [features] is configured or --profile is given
     validated_foda = features.validate_profile(config.get("features"), profile=profile)
 
     return {
         "config": config,
+        "worker": worker_limits,
         "config_file": config_file,
         "policy_root": policy_root,
         "target_root": target_root,
@@ -822,13 +824,14 @@ def _run_outcomes(proj, work_root, key):
         closed=closed,
         unresolved=unresolved,
     )
-    with Worker() as worker:
+    with Worker(frame_bytes=proj["worker"]["frame_bytes"]) as worker:
         report = worker.judge_role(
-            DEFAULT_BUDGET,
+            proj["worker"]["budget"],
             "outcomes",
             scope,
             evidence.worker_envelope(envelope),
             outcomes_req,
+            timeout=proj["worker"]["timeout_seconds"],
         )
     evidence.write_canonical(destination, envelope, durable=True)
     result = {**report, "binding": binding}
@@ -930,13 +933,14 @@ def _execute_replay(proj, work_root, key, *, use_serve, include_configured=True)
         unresolved=unresolved,
     )
     configured_replay = replay.configured_policy(journeys, vectors)
-    with Worker() as worker:
+    with Worker(frame_bytes=proj["worker"]["frame_bytes"]) as worker:
         report = worker.judge_role(
-            DEFAULT_BUDGET,
+            proj["worker"]["budget"],
             "replay",
             scope,
             evidence.worker_envelope(envelope),
             configured_replay,
+            timeout=proj["worker"]["timeout_seconds"],
         )
     evidence.write_canonical(destination, envelope, durable=True)
     result = {**report, "binding": binding}
@@ -1014,13 +1018,14 @@ def _run_faults(args, proj, work_root, key):
         unresolved=unresolved,
     )
     fault_policy = faults.policy(config["faults"])
-    with Worker() as worker:
+    with Worker(frame_bytes=proj["worker"]["frame_bytes"]) as worker:
         report = worker.judge_role(
-            DEFAULT_BUDGET,
+            proj["worker"]["budget"],
             "faults",
             scope,
             evidence.worker_envelope(envelope),
             fault_policy,
+            timeout=proj["worker"]["timeout_seconds"],
         )
     evidence.write_canonical(destination, envelope, durable=True)
     result = {**report, "binding": binding}
@@ -1239,8 +1244,11 @@ def _run_judge(args, proj, work_root, key):
     elif args.command in {"check", "gate"} and args.changed:
         query = ["changed", [evidence.source_file(f) for f in args.changed]]
 
-    with Worker() as worker:
-        report = worker.judge_v2(DEFAULT_BUDGET, scopes, worker_envelopes, policy_tuple, query)
+    with Worker(frame_bytes=proj["worker"]["frame_bytes"]) as worker:
+        report = worker.judge_v2(
+            proj["worker"]["budget"], scopes, worker_envelopes, policy_tuple, query,
+            timeout=proj["worker"]["timeout_seconds"],
+        )
 
     if (
         args.command == "explain"

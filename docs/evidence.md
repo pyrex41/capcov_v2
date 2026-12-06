@@ -36,9 +36,10 @@ Any of the 6 roles may register `[plugins.<role>]` with `name`, `version`, `path
 
 ## Worker protocol (`judge-v2` and `judge-role`)
 
-The Python host supervises `capcov-worker` (compiled from `kernel/worker.shenmod` on `shen-jit` v0.13) using LF-delimited UTF-8 JSON frames capped at `1_048_576` bytes:
+The Python host supervises `capcov-worker` (compiled from `kernel/worker.shenmod` on `shen-jit` v0.13) using LF-delimited UTF-8 JSON frames capped at `1_048_576` bytes by default (raise with `[worker].frame_bytes`, up to 64 MiB):
 
 - `["echo", Payload]` -> `["ok", Payload]`
+- `["limits", FrameBytes]` -> `["ok", FrameBytes]`: sets this process's frame limit (1 MiB..64 MiB); the host sends it first when `[worker].frame_bytes` is set
 - `["judge-v2", Budget, Scopes, Envelopes, Policy, Query]` -> `["ok", Report]`
   - `Scopes`: `[StaticScope, ScipScopeOrNull, ContractExpectedList, ObserveScopes, OutcomesScopeOrNull, ReplayScopeOrNull, FaultsScopeOrNull]`
   - `Envelopes`: `[StaticEnv, ContractEnvOrNull, ObserveEnv, OutcomesEnvOrNull, ReplayEnvOrNull, FaultsEnvOrNull]`

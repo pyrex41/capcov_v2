@@ -135,6 +135,34 @@ class SurfacesTests(unittest.TestCase):
             surfaces.interpolate_cli(["<id>"], {})
 
 
+class WorkerLimitsTests(unittest.TestCase):
+    def test_limits_spec_defaults_bounds_and_unknown_keys(self):
+        self.assertEqual(worker.limits(None), {"budget": 100_000, "frame_bytes": 1_048_576, "timeout_seconds": 30})
+        self.assertEqual(
+            worker.limits({"budget": 5_000_000, "frame_bytes": 16_777_216, "timeout_seconds": 300}),
+            {"budget": 5_000_000, "frame_bytes": 16_777_216, "timeout_seconds": 300},
+        )
+        for bad in (
+            {"budget": 0}, {"budget": 1_000_000_001}, {"budget": True}, {"budget": 1.5},
+            {"frame_bytes": 1_048_575}, {"frame_bytes": 67_108_865},
+            {"timeout_seconds": 0}, {"timeout_seconds": 3601},
+            {"fuel": 10}, [],
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                worker.limits(bad)
+
+    def test_worker_frame_limit_follows_configuration(self):
+        payload = "x" * 2_000_000
+        with worker.Worker() as small:
+            with self.assertRaisesRegex(worker.WorkerError, "frame limit"):
+                small.echo(payload)
+        with worker.Worker(frame_bytes=4_194_304) as large:
+            self.assertEqual(large.echo(payload, timeout=20), payload)
+            # A restarted process gets the same limit again.
+            large.close()
+            self.assertEqual(large.echo(payload, timeout=20), payload)
+
+
 class EvidenceProtocolTests(unittest.TestCase):
     def test_canonical_and_parse_strictness(self):
         raw = evidence.canonical({"b": 1, "a": [True, None, "π"]})

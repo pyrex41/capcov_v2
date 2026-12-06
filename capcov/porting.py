@@ -5,7 +5,7 @@ from pathlib import Path
 import tomllib
 
 from . import claims, contract, evidence, faults, features, flows, outcomes, scip, surfaces
-from .worker import Worker
+from .worker import Worker, limits as worker_limits_spec
 
 _ALLOWED_EXPECTATIONS_SPEC_KEYS = frozenset({"path", "sha256", "overrides"})
 _ALLOWED_EXPECTATIONS_DOC_KEYS = frozenset({
@@ -409,7 +409,7 @@ def record(
     profile=None,
     issuers=None,
     worker=None,
-    budget=100_000,
+    budget=None,
 ):
     """Verify an authenticated passing incumbent work dir and write capcov-expectations/v2."""
     config_file = Path(config_path)
@@ -418,6 +418,9 @@ def record(
     config_bytes = evidence._read_regular_nofollow(config_file)
     policy_sha256 = evidence.digest(config_bytes)
     config = tomllib.loads(config_bytes.decode("utf-8"))
+    worker_limits = worker_limits_spec(config.get("worker"))
+    if budget is None:
+        budget = worker_limits["budget"]
 
     source_setting = config.get("capcov", {}).get("source", ".")
     policy_root, resolved_target_root, _ = _resolve_roots(
@@ -497,8 +500,10 @@ def record(
     if worker is not None:
         report = worker.judge_v2(budget, scopes, worker_envelopes, worker_policy, None)
     else:
-        with Worker() as managed_worker:
-            report = managed_worker.judge_v2(budget, scopes, worker_envelopes, worker_policy, None)
+        with Worker(frame_bytes=worker_limits["frame_bytes"]) as managed_worker:
+            report = managed_worker.judge_v2(
+                budget, scopes, worker_envelopes, worker_policy, None, timeout=worker_limits["timeout_seconds"],
+            )
 
     if not isinstance(report, dict) or report.get("verdict") != "pass":
         raise ValueError(f"cannot record expectations: incumbent gate verdict is {report.get('verdict')!r}")

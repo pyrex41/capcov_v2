@@ -219,6 +219,33 @@ class KernelTransportAndBudgetTests(unittest.TestCase):
         self.assertEqual(trunc.returncode, 0, trunc.stderr.decode())
         self.assertEqual(json.loads(trunc.stdout), ["error", "truncated worker frame"])
 
+    def test_limits_request_raises_the_frame_limit_within_bounds(self):
+        exe = _find_worker()
+        big = b'["echo","' + b"x" * 2_000_000 + b'"]\n'
+        frames = (
+            b'["limits",1000]\n'            # below the 1 MiB floor
+            b'["limits",67108865]\n'        # above the 64 MiB ceiling
+            b'["limits","4194304"]\n'       # not an integer
+            b'["limits",4194304]\n'
+            + big
+            + b'["echo","after"]\n'
+        )
+        proc = subprocess.run([exe], input=frames, capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        lines = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(lines[0], ["error", "invalid worker limits"])
+        self.assertEqual(lines[1], ["error", "invalid worker limits"])
+        self.assertEqual(lines[2], ["error", "invalid worker limits"])
+        self.assertEqual(lines[3], ["ok", 4194304])
+        self.assertEqual(lines[4], ["ok", "x" * 2_000_000])
+        self.assertEqual(lines[5], ["ok", "after"])
+        # The raised limit still bounds frames.
+        over = b'["limits",1048576]\n["limits",2097152]\n' + b'["echo","' + b"x" * 2_200_000 + b'"]\n["echo","alive"]\n'
+        proc = subprocess.run([exe], input=over, capture_output=True, timeout=20)
+        lines = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(lines[2], ["error", "worker frame exceeds limit"])
+        self.assertEqual(lines[3], ["ok", "alive"])
+
     def test_unknown_requests_and_v1_clean_break(self):
         with RawWorker() as w:
             for req in (

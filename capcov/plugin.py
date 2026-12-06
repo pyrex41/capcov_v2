@@ -99,7 +99,7 @@ def _run_producer(path, directory, request, *, timeout=PRODUCER_TIMEOUT):
             if process.returncode is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):  # EPERM: only zombies left (macOS)
                     pass
 
     result = subprocess.CompletedProcess(process.args, process.returncode, bytes(response))

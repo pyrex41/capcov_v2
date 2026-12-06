@@ -465,6 +465,31 @@ class OtlpObserveTests(unittest.TestCase):
             _cli(config, work, "observe", "--otlp", spans, status=2)
 
 
+class WorkerLimitsConfigTests(unittest.TestCase):
+    def test_worker_table_sets_budget_and_rejects_unknown_keys(self):
+        spans_attrs = ("svc", 2, {"rpc.service": "command", "rpc.method": "archive", "http.response.status_code": 200})
+        helper = OtlpObserveTests()
+        for worker_toml, status, needle in (
+            ('[worker]\nbudget = 50\n', 2, "inference budget exhausted"),
+            ('[worker]\nbudget = 5000000\nframe_bytes = 4194304\ntimeout_seconds = 120\n', 0, None),
+            ('[worker]\nfuel = 5\n', 2, "unknown keys"),
+            ('[worker]\nframe_bytes = 100\n', 2, "frame_bytes"),
+        ):
+            with self.subTest(worker_toml=worker_toml), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = helper._project(root, '[otlp]\nservice = "svc"\ncomplete = true\n\n' + worker_toml)
+                spans = helper._spans(root, spans_attrs)
+                work = root / "work"
+                if needle in (None, "inference budget exhausted"):
+                    _cli(config, work, "discover")
+                    _cli(config, work, "observe", "--otlp", spans)
+                    report = _cli(config, work, "check", status=status)
+                    if needle:
+                        self.assertIn(needle, report["operational_failure"])
+                else:
+                    report = _cli(config, work, "discover", status=2)
+                    self.assertIn(needle, report["operational_failure"])
+
 class Phase3StaticGraphAndBranchesTests(unittest.TestCase):
     def test_multihop_scip_config_recovered_forbid_reach_isolation_and_slicing(self):
         with tempfile.TemporaryDirectory() as tmp:

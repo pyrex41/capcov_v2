@@ -136,24 +136,36 @@ In autonomous or holdout CI workflows, isolate target execution as described abo
 | `1` | `gate`, `outcomes`, `replay`, or `faults` failed. |
 | `2` | Operational failure (`{"operational_failure": "..."}` on stderr). |
 
-## 7. Limits on large targets
+## 7. Worker limits on large targets (`[worker]`)
 
-Two fixed limits bound how much a single run can judge. Both fail with exit status `2`, not with a wrong verdict.
+Every judgment runs in the Shen worker under three bounds. Raise them per policy in `[worker]`; each key is optional and bounded:
 
-- **Worker frame: 1 MiB.** Each request to the Shen worker, sealed envelopes included, must fit in `1_048_576` bytes; otherwise you get `worker request exceeds frame limit`. On a large Go service the default AST call graph is usually what overflows it: one 800-route service produced about 9,000 `call_edge` facts, 4.6 MB of static evidence. If you only need surface coverage, turn the call graph off with a `call_query` that matches nothing:
+```toml
+[worker]
+budget = 5000000          # fuel per judgment: 1..1,000,000,000 (default 100,000)
+frame_bytes = 16777216    # largest request or reply: 1 MiB..64 MiB (default 1 MiB)
+timeout_seconds = 300     # per judgment: 1..3600 (default 30)
+```
 
-  ```toml
-  call_query = '((call_expression) @x (#eq? @x "__no_call_graph__"))'
-  ```
+- **`budget`.** If you see `worker inference budget exhausted`, raise this. For scale: one Go service with 812 routes and a 9,000-edge call graph needed between 150k and 200k.
+- **`frame_bytes`.** If you see `worker request exceeds frame limit`, raise this. The host starts the worker, then sends `["limits", frame_bytes]`, and the worker applies the new bound to its frame reader and its JSON codec. A value outside 1 MiB..64 MiB is refused on both sides.
+- **`timeout_seconds`.** If you see `worker timeout`, raise this.
+- The table is part of the policy file, so changing it changes `policy_sha256`: start a new work directory. A run that fails on a limit exits with status `2` and never gives a verdict.
 
-  The handler text is stored once per surface, so capture `@handler` on a short node. A `func(w, r) { ... }` literal stores the whole body, sometimes several KB per surface. For `mux.HandleFunc("METHOD /path", ...)`, anchoring on the selector keeps each fact small:
+The evidence itself can still be trimmed when you need only surface coverage. A `call_query` that matches nothing drops the AST call graph:
 
-  ```
-  (call_expression
-    function: (selector_expression field: (field_identifier) @handler (#match? @handler "^Handle(Func)?$"))
-    arguments: (argument_list . (interpreted_string_literal) @path . (_) .))
-  ```
+```toml
+call_query = '((call_expression) @x (#eq? @x "__no_call_graph__"))'
+```
 
-- **Worker fuel: 100,000 steps.** `check`, `explain`, `gate` and the role judges run with a fixed budget (`DEFAULT_BUDGET` in `capcov/__main__.py`; `porting.py` uses the same value). Past a few hundred surfaces it runs out, and you get `worker inference budget exhausted`. No config key raises it yet.
+The handler text is stored once per surface. So capture `@handler` on a short node rather than on a `func(w, r) { ... }` literal, which stores the whole body:
+
+```
+(call_expression
+  function: (selector_expression field: (field_identifier) @handler (#match? @handler "^Handle(Func)?$"))
+  arguments: (argument_list . (interpreted_string_literal) @path . (_) .))
+```
+
+External producer plugins have a separate 1 MiB response limit (`MAX_RESPONSE` in `capcov/plugin.py`). `[worker]` does not change it.
 
 A registration built at run time (`method + " /path"`, `base + "/x"`) can't be read statically. A `candidate_query` reports each one as `unclassified-route-call`, and any such blind spot leaves `static-inventory/v2` unissued, so CapCov never calls the inventory complete while one remains.
