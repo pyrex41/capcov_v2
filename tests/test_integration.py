@@ -490,6 +490,89 @@ class WorkerLimitsConfigTests(unittest.TestCase):
                     report = _cli(config, work, "discover", status=2)
                     self.assertIn(needle, report["operational_failure"])
 
+class RoutesFileTests(unittest.TestCase):
+    GO = (
+        'package main\n\nimport (\n\t"fmt"\n\t"net/http"\n)\n\n'
+        'func h(w http.ResponseWriter, r *http.Request) {}\n\n'
+        'func main() {\n'
+        '\tmux := http.NewServeMux()\n'
+        '\tmux.HandleFunc("GET /notes", h)\n'                       # line 12
+        '\tmux.HandleFunc(fmt.Sprintf("GET /v%d/notes", 2), h)\n'   # line 13: never foldable
+        '\tmux.Handle(nil, nil)\n'                                  # line 14: not a route at all
+        '\thttp.ListenAndServe(":8080", mux)\n'
+        '}\n'
+    )
+
+    def _project(self, root, routes=None, *, sha=None, source_sha=None):
+        src = root / "src"
+        src.mkdir(exist_ok=True)
+        (src / "main.go").write_text(self.GO, encoding="utf-8")
+        text = (
+            '[capcov]\nsource = "src"\n\n'
+            '[[adapters]]\nname = "go-mux"\nlanguage = "go"\nglobs = ["*.go"]\nfold = true\n'
+            'query = """(call_expression function: (selector_expression field: (field_identifier) @handler '
+            '(#match? @handler "^Handle(Func)?$")) arguments: (argument_list . (interpreted_string_literal) @path . (_) .))"""\n'
+            'candidate_query = """(call_expression function: (selector_expression field: (field_identifier) @fn '
+            '(#match? @fn "^Handle(Func)?$"))) @route"""\n'
+        )
+        if routes is not None:
+            data = json.dumps(routes).encode()
+            (root / "routes.json").write_bytes(data)
+            src_sha, _ = evidence.snapshot(src, ["*.go"])
+            text += (
+                '\n[routes]\nfile = "routes.json"\n'
+                f'sha256 = "{sha or evidence.digest(data)}"\n'
+                f'recorded_source_sha256 = "{source_sha or src_sha}"\n'
+            )
+        config = root / "capcov.toml"
+        config.write_text(text, encoding="utf-8")
+        return config
+
+    def _static(self, work):
+        return json.loads((work / "static.json").read_text())
+
+    def test_routes_file_resolves_blind_sites_and_closes_the_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            _cli(self._project(root), work, "discover")
+            static = self._static(work)
+            self.assertEqual(static["closed"], [])
+            self.assertEqual(sorted(u[2] for u in static["unresolved"]), [13, 14])
+
+        routes = {"format": "capcov-routes/v1", "routes": [
+            {"file": "main.go", "line": 13, "surfaces": ["GET /v2/notes"]},
+            {"file": "main.go", "line": 14, "surfaces": []},
+        ]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            _cli(self._project(root, routes), work, "discover")
+            static = self._static(work)
+            self.assertEqual(static["unresolved"], [])
+            self.assertEqual([c["predicate"] for c in static["closed"]], ["static-inventory/v2"])
+            surfaces_found = sorted(
+                (f["args"][0][2], f["args"][1]) for f in static["facts"] if f["rel"] == "static_surface"
+            )
+            self.assertEqual(surfaces_found, [("/notes", "HandleFunc"), ("/v2/notes", "routes-file")])
+
+    def test_routes_file_must_match_blind_sites_and_its_pins(self):
+        good = [{"file": "main.go", "line": 13, "surfaces": ["GET /v2/notes"]}]
+        for routes, kwargs, needle in (
+            ({"format": "capcov-routes/v1", "routes": [{"file": "main.go", "line": 12, "surfaces": ["GET /x"]}]},
+             {}, "matches no blind route site"),
+            ({"format": "capcov-routes/v1", "routes": good}, {"sha": "0" * 64}, "routes file digest"),
+            ({"format": "capcov-routes/v1", "routes": good}, {"source_sha": "1" * 64}, "source snapshot"),
+            ({"format": "capcov-routes/v1", "routes": good + good}, {}, "duplicate"),
+            ({"format": "capcov-routes/v1", "routes": [{"file": "main.go", "line": 13, "surfaces": ["nonsense"]}]},
+             {}, "surface"),
+            ({"format": "other", "routes": good}, {}, "format"),
+        ):
+            with self.subTest(needle=needle), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                report = _cli(self._project(root, routes, **kwargs), root / "work", "discover", status=2)
+                self.assertIn(needle, report["operational_failure"])
+
 class Phase3StaticGraphAndBranchesTests(unittest.TestCase):
     def test_multihop_scip_config_recovered_forbid_reach_isolation_and_slicing(self):
         with tempfile.TemporaryDirectory() as tmp:

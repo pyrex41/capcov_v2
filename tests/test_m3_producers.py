@@ -282,6 +282,119 @@ func helper() {}
         self.assertEqual(blind_empty, [["no-go-sources", None, None]])
 
 
+_FOLD_ROUTES_GO = b"""package main
+
+import (
+	"net/http"
+	"os"
+)
+
+const apiBase = "/api/v1"
+
+var packageRoutes = []string{"GET /pkg"}
+
+func h(w http.ResponseWriter, r *http.Request) {}
+
+func registerSave(mux *http.ServeMux, name string) {
+	mux.HandleFunc("POST /save/"+name, h) // L15
+}
+
+func registerBad(mux *http.ServeMux, name string) {
+	mux.HandleFunc("GET /bad/"+name, h) // L19
+}
+
+func registerValue(mux *http.ServeMux, name string) {
+	mux.HandleFunc("GET /value/"+name, h) // L23
+}
+
+func routes(mux *http.ServeMux) {
+	for _, seg := range []string{"a-list", "b-list"} {
+		mux.HandleFunc("GET /x/"+seg+"/items", h) // L28
+	}
+	table := []struct{ pattern, body string }{{"GET /p1", "x"}, {pattern: "POST /p2", body: "y"}}
+	for _, rt := range table {
+		rt := rt
+		mux.HandleFunc(rt.pattern, h) // L33
+	}
+	base := apiBase + "/docs"
+	mux.HandleFunc("GET "+base, h) // L36
+	for _, v := range []struct{ m, p string }{{"GET", "/a"}, {"POST", "/b"}} {
+		mux.HandleFunc(v.m+" "+v.p, h) // L38
+	}
+	registerSave(mux, "doc")
+	registerSave(mux, "task")
+	registerBad(mux, "ok")
+	registerBad(mux, os.Getenv("X"))
+	registerValue(mux, "a")
+	f := registerValue
+	_ = f
+	p := "GET /r1"
+	p = "GET /r2"
+	mux.HandleFunc(p, h) // L49
+	for _, pattern := range packageRoutes {
+		mux.HandleFunc(pattern, h) // L51
+	}
+	for _, a := range []string{"a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "aa", "ab", "ac", "ad", "ae", "af", "ag"} {
+		for _, b := range []string{"b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "ba", "bb", "bc", "bd", "be", "bf", "bg"} {
+			mux.HandleFunc("GET /"+a+"/"+b, h) // L55
+		}
+	}
+	mux.HandleFunc("GET /literal", h) // L58
+}
+"""
+
+_FOLD_ADAPTER = {
+    "name": "go-mux",
+    "language": "go",
+    "globs": ["*.go"],
+    "query": """
+    (call_expression
+      function: (selector_expression field: (field_identifier) @handler (#match? @handler "^Handle(Func)?$"))
+      arguments: (argument_list . (interpreted_string_literal) @path . (_) .))
+    """,
+    "candidate_query": """
+    (call_expression
+      function: (selector_expression field: (field_identifier) @fn (#match? @fn "^Handle(Func)?$"))) @route
+    """,
+    "call_query": '((call_expression) @x (#eq? @x "__none__"))',
+}
+
+
+class FoldRouteTests(unittest.TestCase):
+    def _surfaces(self, facts):
+        return sorted(
+            (" ".join(f["args"][0][1:]), f["args"][1], f["args"][3]) for f in facts if f["rel"] == "static_surface"
+        )
+
+    def test_without_fold_every_built_pattern_is_blind(self):
+        facts, blind = producers.discover({"main.go": _FOLD_ROUTES_GO}, [dict(_FOLD_ADAPTER)])
+        self.assertEqual(self._surfaces(facts), [("GET /literal", "HandleFunc", 58)])
+        self.assertEqual(
+            sorted(b[2] for b in blind if b[0] == "unclassified-route-call"),
+            [15, 19, 23, 28, 33, 36, 38, 49, 51, 55],
+        )
+
+    def test_fold_resolves_exact_sets_and_leaves_unsound_sites_blind(self):
+        facts, blind = producers.discover({"main.go": _FOLD_ROUTES_GO}, [dict(_FOLD_ADAPTER, fold=True)])
+        evidence.validate_rows("static", facts, [], blind)
+        self.assertEqual(self._surfaces(facts), sorted([
+            ("POST /save/doc", "folded:HandleFunc", 15),
+            ("POST /save/task", "folded:HandleFunc", 15),
+            ("GET /x/a-list/items", "folded:HandleFunc", 28),
+            ("GET /x/b-list/items", "folded:HandleFunc", 28),
+            ("GET /p1", "folded:HandleFunc", 33),
+            ("POST /p2", "folded:HandleFunc", 33),
+            ("GET /api/v1/docs", "folded:HandleFunc", 36),
+            # Fields of one element stay together: no GET /b or POST /a.
+            ("GET /a", "folded:HandleFunc", 38),
+            ("POST /b", "folded:HandleFunc", 38),
+            ("GET /literal", "HandleFunc", 58),
+        ]))
+        # 19: one caller passes a non-literal. 23: the function is also used as a value. 49: reassigned local.
+        # 51: package-level var. 55: 17 x 17 = 289 patterns, over the cap.
+        self.assertEqual(sorted(b[2] for b in blind if b[0] == "unclassified-route-call"), [19, 23, 49, 51, 55])
+
+
 class ObserveTests(unittest.TestCase):
     def test_observe_har_statuses_and_malformed(self):
         har_data = evidence.canonical({

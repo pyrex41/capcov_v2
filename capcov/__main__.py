@@ -25,7 +25,7 @@ from . import (
     scip,
     surfaces,
 )
-from . import worker as worker_module
+from . import routes, worker as worker_module
 from .worker import Worker, WorkerFailure
 
 
@@ -67,6 +67,11 @@ def _validate_adapters(config, *, has_static_plugin):
         surface_kind = adapter.get("surface_kind", "http")
         if surface_kind not in {"http", "cli", "rpc", "fn"}:
             raise ValueError(f"adapters[{idx}].surface_kind must be http, cli, rpc, or fn")
+        if "fold" in adapter:
+            if type(adapter["fold"]) is not bool:
+                raise ValueError(f"adapters[{idx}].fold must be a boolean")
+            if adapter["fold"] and (lang != "go" or surface_kind != "http" or "candidate_query" not in adapter):
+                raise ValueError(f"adapters[{idx}].fold needs a go http adapter with a candidate_query")
         if "suffixes" in adapter:
             suffixes = adapter["suffixes"]
             if (
@@ -203,6 +208,9 @@ def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
 
     otlp_spec = _validate_otlp_spec(config.get("otlp"), has_observe_plugin=("observe" in plugin_specs))
     worker_limits = worker_module.limits(config.get("worker"))
+    routes_spec = routes.validate_spec(config.get("routes"))
+    if routes_spec is not None and "static" in plugin_specs:
+        raise ValueError("[routes] requires built-in static discovery")
 
     # Validate FODA profile early if [features] is configured or --profile is given
     validated_foda = features.validate_profile(config.get("features"), profile=profile)
@@ -210,6 +218,7 @@ def _project(config_path, *, target_dir=None, fixture_root=None, profile=None):
     return {
         "config": config,
         "worker": worker_limits,
+        "routes": routes_spec,
         "config_file": config_file,
         "policy_root": policy_root,
         "target_root": target_root,
@@ -409,6 +418,11 @@ def _run_discover(proj, work_root, key):
             use_scip=(scip_spec is not None),
             resolved_sites=resolved_sites,
         )
+        if proj["routes"] is not None:
+            disc_facts, disc_blind = routes.apply(
+                routes.load(proj["routes"], policy_root, source_id), disc_facts, disc_blind,
+                use_scip=(scip_spec is not None),
+            )
         if scip_spec is not None:
             _, scip_facts, scip_gaps, relations_sha = scip.resolve(
                 scip_spec,

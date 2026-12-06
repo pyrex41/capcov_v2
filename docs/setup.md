@@ -25,11 +25,45 @@ Set `[capcov].source` relative to `--target` (default `"."`). Each `[[adapters]]
 | `globs` | Files entering the source snapshot. |
 | `query` | Tree-sitter query capturing `@handler` plus `@path`/`@method` (HTTP), `@subcommand`/`@args` (CLI), `@service`/`@method` (RPC), or `@module`/`@symbol` (fn). |
 | `candidate_query` | Optional wider candidate query (`@route`) to surface unclassified registrations as blind spots. |
+| `fold` | Go `http` adapters with a `candidate_query`: fold candidate patterns built from literals into their exact set (see [Routes built in code](#routes-built-in-code)). |
 | `mount_prefix` | Optional router mount prefix composed onto discovered HTTP paths. |
 | `branch_nodes` / `exception_nodes` | Optional AST node types inside handlers tracked as opt-in `static_branch` obligations. |
 | `call_query` | Optional custom Tree-sitter query for AST `call_edge` / `unresolved_call` extraction. |
 
 You can also configure `[[store_profiles]]` (`name`, `language`, `entity`, `op_kind`, `query` or `pattern`) to emit `store_op` facts, and `[graph]` (`must_reach`, `forbid_reach`) invariants.
+
+### Routes built in code
+
+A `candidate_query` reports every registration the main query can't read as a blind spot (`unclassified-route-call`). While one remains, `static-inventory/v2` is not issued. There are two ways to resolve blind spots, and both are exact or nothing.
+
+**Fold them from the source (`fold = true`, Go).** CapCov evaluates the pattern argument when every value reaching it is written in the source:
+- string literals, `+`, `const`, and locals declared once and never reassigned or address-taken;
+- `for _, v := range` over a slice literal, including fields of struct elements (keyed, or positional when the struct type is declared in the same package);
+- parameters of an unexported function whose every reference is a direct call with foldable arguments, one level deep.
+
+The fields of one element and the arguments of one call stay together, so `v.m+" "+v.p` over `{"GET","/a"},{"POST","/b"}` folds to exactly `GET /a` and `POST /b`.
+
+Anything else leaves the site blind: `Sprintf`, map lookups, package-level `var`, method parameters, a function also used as a value, a method-less pattern, or more than 256 patterns. Folded surfaces carry `folded:<call>` as their handler text.
+
+**Declare them in a pinned routes file (`[routes]`).** For what can't be folded, list the surfaces each blind call site registers:
+
+```json
+{"format": "capcov-routes/v1",
+ "routes": [{"file": "main.go", "line": 13, "surfaces": ["GET /v2/notes"]},
+            {"file": "telemetry.go", "line": 40, "surfaces": []}]}
+```
+
+```toml
+[routes]
+file = "routes.json"                 # policy-relative
+sha256 = "<SHA-256 of routes.json>"
+recorded_source_sha256 = "<source_sha256 of the run it describes>"
+```
+
+- **Writing it.** A person can write it. A service can also dump it. In Go 1.22+, each `ServeMux` pattern keeps its registration site, so a test can build the real mux and read `file:line` for every pattern, once per configuration that changes which routes register.
+- **What an entry does.** It resolves a blind site only on an exact file and line match. An entry that matches no blind site is an error, so a stale file fails rather than passing silently. `surfaces: []` states that a candidate call is not a route.
+- **Provenance.** Declared surfaces carry `routes-file` as their handler text.
+- **What it can express.** Surfaces must parse in CapCov's grammar. Go's multi-segment `{name...}` wildcard and method-less patterns can't be declared, so those sites stay blind.
 
 ## 3. Managed `--serve` and `[runtime]`
 
@@ -168,4 +202,3 @@ The handler text is stored once per surface. So capture `@handler` on a short no
 
 External producer plugins have a separate 1 MiB response limit (`MAX_RESPONSE` in `capcov/plugin.py`). `[worker]` does not change it.
 
-A registration built at run time (`method + " /path"`, `base + "/x"`) can't be read statically. A `candidate_query` reports each one as `unclassified-route-call`, and any such blind spot leaves `static-inventory/v2` unissued, so CapCov never calls the inventory complete while one remains.

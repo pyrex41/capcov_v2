@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 from urllib.parse import urlsplit
 
-from . import evidence
+from . import evidence, gofold
 from .evidence import parse, producer_identity
 from .surfaces import normalize_ignore_pattern, origin, parse_surface, surface
 
@@ -332,6 +332,29 @@ def _resolve_handler_fn(handler_node, handler_text, file_path, funcs_by_file, fu
         if tail in funcs_by_name and len(funcs_by_name[tail]) == 1:
             return funcs_by_name[tail][0]
     return None
+
+
+def _fold_route(route, rel_path, adapter, go_packages, surface_kind, mounts):
+    """(handler text, identities) for a candidate route call folded to an exact pattern set, else None."""
+    if go_packages is None or surface_kind != "http":
+        return None
+    package = go_packages.get(str(PurePosixPath(rel_path).parent))
+    patterns = gofold.fold_call(route, package) if package is not None else None
+    if patterns is None:
+        return None
+    identities = []
+    for pattern in patterns:
+        parts = pattern.split(" ", 1)
+        if len(parts) != 2 or not parts[0].isupper() or not parts[1].startswith("/"):
+            return None  # a method-less or malformed pattern: leave the whole site blind
+        try:
+            path = _compose_mount_prefix(_resolve_mount_prefix(adapter, rel_path, route, mounts), parts[1])
+            identities.append(surface("http", parts[0], path, template=True))
+        except (ValueError, SyntaxError):
+            return None
+    function = route.child_by_field_name("function")
+    name = function.child_by_field_name("field") if function is not None and function.type == "selector_expression" else function
+    return f"folded:{_clean_single_line(name.text.decode('utf-8'), 'handler')}", identities
 
 
 def add_route(facts, locations, identity, handler, path, line):
@@ -966,6 +989,11 @@ def discover(
             candidates_query = None
 
         route_call_ids_by_file = defaultdict(set)
+        go_packages = (
+            gofold.packages([(rel_path, root) for rel_path, _, root in parsed_files])
+            if adapter.get("fold") and lang_name == "go"
+            else None
+        )
 
         for rel_path, data, root in parsed_files:
             captured = _go_forwarding_calls(root) if is_legacy_go else set()
@@ -1023,8 +1051,21 @@ def discover(
 
             if candidates_query is not None:
                 for route in QueryCursor(candidates_query).captures(root).get("route", []):
-                    if route.id not in captured:
-                        blind.append(["unclassified-route-call", rel_path, route.start_point.row + 1])
+                    if route.id in captured:
+                        continue
+                    line = route.start_point.row + 1
+                    folded = _fold_route(route, rel_path, adapter, go_packages, surface_kind, mounts)
+                    if folded is None:
+                        blind.append(["unclassified-route-call", rel_path, line])
+                        continue
+                    handler_text = folded[0]
+                    for identity in folded[1]:
+                        add_route(facts, locations, identity, handler_text, rel_path, line)
+                        if not use_scip:
+                            facts.append({
+                                "rel": "handler_symbol",
+                                "args": [identity, f"local:{rel_path}:{handler_text}", rel_path, line],
+                            })
 
             # Extract AST call edges & unresolved calls within all functions in this file
             adapter_call_queries = []
