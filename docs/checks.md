@@ -37,6 +37,40 @@ status = 404
 
 Configure `[flows]` (`initial_facts`, `max_states`, `max_depth`, `[[flows.transitions]]`) to synthesize minimal prerequisite journeys via `capcov flows` (and execute them via `capcov replay` or `capcov flows --execute`). Unreachable guarded transitions emit `unreachable-efsm-transition` and block `gate`.
 
+### Source-first replay waves
+
+Generate `impact --changed FILE ...` reports after `discover --static-only`
+in separate planning work directories on each side of a port, using the changed
+files on that side. This skips the configured runtime build and needs no
+observation or replay. `impact --affected-by SYMBOL_OR_FILE` can seed the plan directly;
+existing `check --changed` and `explain --affected-by` reports work too. Use both
+graphs so a dependency missing from one side can still prioritize a check:
+
+```sh
+capcov --config shared.toml replay-plan \
+  --impact incumbent-impact.json --impact candidate-impact.json \
+  --wave-steps 20 --out-dir replay-waves
+```
+
+CapCov puts journeys and vectors matching either report in the first waves,
+then schedules the rest. A journey always stays intact, even if it exceeds
+the step budget. Unresolved flows stay visible in the plan. An empty impact
+report moves checks to the remaining waves; it does not eliminate them.
+
+To run a wave on both implementations, append its generated TOML fragment to
+a diagnostic policy that omits the original `[replay]`, `[vectors]`, and
+`[flows]` sections. Use the same wave assertions, equivalent initial fixtures,
+and separate work directories. Keep setup dependencies within a journey;
+each wave starts from its own fixture state. Use the same wave policy on both
+sides for `diff`, and collect `discover` and `observe` as usual before
+comparing the work directories. Diff compares the evidence collected by the
+configured checks; it does not compare arbitrary response bodies.
+
+Have one verifier run paired waves and share their results so individual
+agents don't repeat them. Treat the wave files and any holdout inputs as
+verifier-private. Run the original policy for the full qualification gate;
+these diagnostic fragments do not carry evidence forward to later builds.
+
 ## Differential porting (`record`, `[expectations]`, `diff`)
 
 1. Run the passing, complete incumbent pipeline and export expectations:

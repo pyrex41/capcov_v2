@@ -23,9 +23,11 @@ Global flags: `capcov [--version] [--config PATH] [--target DIR] [--fixture-root
 | Command | Purpose |
 | --- | --- |
 | `discover` | Snapshot target sources, build `[runtime]` binary if configured, and publish `static.json` (plus `contract.json`). |
+| `impact` | Map changed files or a symbol to affected surfaces after discovery, without runtime evidence. |
 | `observe` | Ingest `--har`, `--capture`, `--cli`, `--rpc`, `--branch-trace`, and `--otlp` (OpenTelemetry Collector OTLP/JSON), with optional `--serve`, into `observe.json`. |
 | `outcomes` | Run configured test suite (`CAPCOV_JUNIT`), seal `outcomes.json`, and adjudicate via `judge-role`. |
 | `replay` | Execute `[replay.journeys]`, `[replay.cases]`, `[vectors]`, and `[flows]` journeys (with optional `--serve`) into `replay.json`. |
+| `replay-plan` | Use source impact reports to put affected journeys and vectors first in bounded diagnostic waves, without running replay. |
 | `flows` | Plan bounded EFSM prerequisite journeys (`--out`, `--execute`) and detect unreachable guarded transitions. |
 | `faults` | Run deterministic HTTP fault schedules against a managed or external origin. In-process crash testing uses an instrumented target and a trusted faults producer. |
 | `record --out PATH` | Seal an authenticated passing incumbent run into `capcov-expectations/v2`. |

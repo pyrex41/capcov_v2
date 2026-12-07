@@ -282,7 +282,8 @@ def _contract_predicates(config):
     ] or ["openapi-inventory/v2"]
 
 
-def judgment_scopes(config, binding, work_root, key, envelopes, *, scip_snapshot=None):
+def judgment_scopes(config, binding, work_root, key, envelopes, *, scip_snapshot=None,
+                    static_only=False):
     """Build the worker scope vector for check, gate, explain, and record."""
     source_sha = binding["source_sha256"]
     policy_sha = binding["policy_sha256"]
@@ -307,6 +308,8 @@ def judgment_scopes(config, binding, work_root, key, envelopes, *, scip_snapshot
     contract_scopes = [
         [predicate, static_scope] for predicate in _contract_predicates(config)
     ]
+    if static_only:
+        return [static_scope, scip_scope, contract_scopes, [], None, None, None]
 
     observe_scopes = []
     runtime_obs_path = work_root / "runtime-observe.json"

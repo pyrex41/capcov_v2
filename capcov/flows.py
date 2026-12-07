@@ -118,12 +118,14 @@ def plan(spec):
         maximal_paths.append(path)
 
     journeys = []
+    journey_transitions = {}
     for path in maximal_paths:
         target_name = transitions[path[-1]]["name"]
         journey_name = f"flow-{target_name}"
         steps = [copy.deepcopy(transitions[idx]["step"]) for idx in path]
         replay.validate_journey_steps(journey_name, steps)
         journeys.append([journey_name, steps])
+        journey_transitions[journey_name] = [transitions[idx]["name"] for idx in path]
 
     covered_transitions = [tr["name"] for tr in transitions if tr["name"] in covered_paths]
     unreachable_transitions = [tr["name"] for tr in transitions if tr["name"] not in covered_paths]
@@ -134,6 +136,7 @@ def plan(spec):
 
     return {
         "journeys": journeys,
+        "journey_transitions": journey_transitions,
         "covered_transitions": covered_transitions,
         "unreachable_transitions": unreachable_transitions,
         "unresolved": unresolved,

@@ -1,6 +1,7 @@
 """CapCov v2 (capcov-evidence/v2) source-bound evidence pipeline and CLI."""
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from . import (
     porting,
     producers,
     replay,
+    replay_plan,
     scip,
     surfaces,
 )
@@ -332,7 +334,7 @@ def _collect_har_bytes(args, config, source_id, *, origin_url, launcher):
     return None
 
 
-def _run_discover(proj, work_root, key):
+def _run_discover(proj, work_root, key, *, static_only=False):
     config = proj["config"]
     policy_root = proj["policy_root"]
     target_root = proj["target_root"]
@@ -342,17 +344,18 @@ def _run_discover(proj, work_root, key):
     adapters = proj["adapters"]
     plugin_specs = proj["plugin_specs"]
 
-    rt_sha = None
-    if "runtime" in config:
+    rt_sha = cli_sha = None
+    if not static_only and "runtime" in config:
         _, rt_sha = commands.build_runtime(
             config["runtime"],
             target_root=target_root,
             stage_dir=work_root / "runtime",
             launcher=proj["launcher"],
         )
-    _, cli_sha = _resolve_cli_binary(
-        config, target_root=target_root, work_root=work_root, for_discover=True, launcher=proj["launcher"],
-    )
+    if not static_only:
+        _, cli_sha = _resolve_cli_binary(
+            config, target_root=target_root, work_root=work_root, for_discover=True, launcher=proj["launcher"],
+        )
 
     foda_profile = proj["validated_foda"]["profile"] if proj["validated_foda"] is not None else None
 
@@ -1194,13 +1197,17 @@ def _run_judge(args, proj, work_root, key):
         has_openspec=(proj["openspec"] is not None),
     )
 
-    required_on_disk = {"static", "observe"}
+    static_only = args.command == "impact"
+    required_on_disk = {"static"} if static_only else {"static", "observe"}
     if "contract" in config:
         required_on_disk.add("contract")
 
     loaded_envelopes = {}
     evidence_used = {}
     for role in evidence.ROLES:
+        if static_only and role not in {"static", "contract"}:
+            loaded_envelopes[role] = None
+            continue
         env_path = work_root / f"{role}.json"
         if not env_path.exists():
             if role in required_on_disk:
@@ -1222,6 +1229,7 @@ def _run_judge(args, proj, work_root, key):
     scopes = porting.judgment_scopes(
         config, binding, work_root, key, loaded_envelopes,
         scip_snapshot=(target_root, proj["files"]),
+        static_only=static_only,
     )
     outcomes_req = outcomes.required_policy(config)
     configured_replay = flows.replay_policy(config)
@@ -1253,7 +1261,12 @@ def _run_judge(args, proj, work_root, key):
     ]
 
     query = None
-    if args.command == "explain":
+    if static_only:
+        query = (
+            ["changed", [evidence.source_file(f) for f in args.changed]]
+            if args.changed else _parse_explain_query(None, args.affected_by)
+        )
+    elif args.command == "explain":
         query = _parse_explain_query(args.surface, args.affected_by)
     elif args.command in {"check", "gate"} and args.changed:
         query = ["changed", [evidence.source_file(f) for f in args.changed]]
@@ -1278,6 +1291,14 @@ def _run_judge(args, proj, work_root, key):
     if evidence.digest(evidence._read_regular_nofollow(proj["config_file"])) != policy_sha:
         raise ValueError("policy changed during the request")
 
+    if static_only:
+        return {
+            "query": report["query"],
+            "impacted_surfaces": report["impacted_surfaces"],
+            "unresolved": report["unresolved"],
+            "binding": binding,
+        }, 0
+
     result = {
         **report,
         "binding": binding,
@@ -1297,6 +1318,18 @@ def run(args):
 
     config_path = args.config if args.config is not None else Path("capcov.toml")
     effective_profile = getattr(args, "sub_profile", None) or args.profile
+
+    if args.command == "replay-plan":
+        _, _, _, config = _load_config(config_path)
+        reports = [json.loads(evidence._read_regular_nofollow(path)) for path in args.impact]
+        result = replay_plan.plan(config, reports, step_budget=args.wave_steps)
+        if args.out_dir is not None:
+            fragments = [replay_plan.fragment(wave["items"]) for wave in result["waves"]]
+            args.out_dir.mkdir()
+            for number, fragment in enumerate(fragments, 1):
+                with (args.out_dir / f"wave-{number}.toml").open("x") as output:
+                    output.write(fragment)
+        return result, 0
 
     if args.command == "flows" and not args.execute:
         _, _, _, config = _load_config(config_path)
@@ -1331,7 +1364,7 @@ def run(args):
     with evidence.lock_work(args.work, create=create_work) as work_root:
         key = evidence.local_key(work_root / "key", create=create_work)
         if args.command == "discover":
-            return _run_discover(proj, work_root, key)
+            return _run_discover(proj, work_root, key, static_only=args.static_only)
         if args.command == "observe":
             return _run_observe(args, proj, work_root, key)
         if args.command == "outcomes":
@@ -1364,7 +1397,18 @@ def build_parser():
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("discover")
+    discover_p = subparsers.add_parser("discover")
+    discover_p.add_argument("--static-only", action="store_true")
+
+    impact_p = subparsers.add_parser("impact")
+    impact_query = impact_p.add_mutually_exclusive_group(required=True)
+    impact_query.add_argument("--changed", nargs="+")
+    impact_query.add_argument("--affected-by")
+
+    replay_plan_p = subparsers.add_parser("replay-plan")
+    replay_plan_p.add_argument("--impact", type=Path, action="append", required=True)
+    replay_plan_p.add_argument("--wave-steps", type=int, default=20)
+    replay_plan_p.add_argument("--out-dir", type=Path)
 
     observe_p = subparsers.add_parser("observe")
     observe_p.add_argument("--har", type=Path)
